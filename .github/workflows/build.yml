@@ -20,13 +20,24 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ca-certificates curl build-essential libmbedtls-dev
+          sudo apt-get install -y --no-install-recommends ca-certificates curl build-essential bzip2
 
       - name: Install Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           rustup default 1.100.1
           rustc --version
+
+      - name: Build mbedTLS 3.6.7 for tests
+        run: |
+          curl -fsSL --retry 3 -o /tmp/mbedtls.tar.bz2 \
+            https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.7/mbedtls-3.6.7.tar.bz2
+          tar -xjf /tmp/mbedtls.tar.bz2 -C /tmp
+          make -C /tmp/mbedtls-3.6.7 -j"$(nproc)" lib CFLAGS="-O2 -fPIC" >/dev/null
+          mkdir -p /tmp/mbedtls-prefix/include /tmp/mbedtls-prefix/lib
+          cp -a /tmp/mbedtls-3.6.7/include/. /tmp/mbedtls-prefix/include/
+          cp /tmp/mbedtls-3.6.7/library/libmbedtls.a /tmp/mbedtls-3.6.7/library/libmbedx509.a /tmp/mbedtls-3.6.7/library/libmbedcrypto.a /tmp/mbedtls-prefix/lib/
+          echo "PINGGRID_MBEDTLS_DIR=/tmp/mbedtls-prefix" >> "$GITHUB_ENV"
 
       - name: Run tests
         run: cargo test --locked --no-fail-fast
