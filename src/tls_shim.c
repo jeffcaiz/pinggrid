@@ -44,6 +44,10 @@ static void pg_free(pg_tls *t) {
 pg_tls *pg_tls_connect(int fd, const char *host, const unsigned char *ca_buf, size_t ca_len,
                        int insecure, char *err_out, size_t err_len) {
     pg_tls *t = calloc(1, sizeof *t);
+    if (!t) {
+        if (err_len) snprintf(err_out, err_len, "out of memory");
+        return NULL;
+    }
     int rc = 0;
     t->io.fd = fd;
     mbedtls_ssl_init(&t->ssl); mbedtls_ssl_config_init(&t->conf); mbedtls_x509_crt_init(&t->ca);
@@ -60,6 +64,10 @@ pg_tls *pg_tls_connect(int fd, const char *host, const unsigned char *ca_buf, si
     if ((rc = mbedtls_ctr_drbg_seed(&t->drbg, mbedtls_entropy_func, &t->ent, (const unsigned char *)pers, strlen(pers))) != 0) goto fail;
 #endif
     if (!insecure) {
+        if (!ca_buf || ca_len == 0 || ca_len == (size_t)-1) {
+            rc = MBEDTLS_ERR_X509_BAD_INPUT_DATA;
+            goto fail;
+        }
         /* mbedtls_x509_crt_parse wants a NUL-terminated PEM buffer and a length
          * that includes the terminator. */
         unsigned char *pem = malloc(ca_len + 1);

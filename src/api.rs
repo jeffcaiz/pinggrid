@@ -100,6 +100,10 @@ fn static_file(root: &std::path::Path, url_path: &str) -> (u16, &'static str, Ve
         }
         path.push(seg);
     }
+    const MAX_UI_FILE: u64 = 2 * 1024 * 1024;
+    if !matches!(std::fs::metadata(&path), Ok(m) if m.is_file() && m.len() <= MAX_UI_FILE) {
+        return (404, "text/plain", b"not found".to_vec());
+    }
     match std::fs::read(&path) {
         Ok(bytes) => {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -129,7 +133,7 @@ async fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) 
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -137,14 +141,26 @@ async fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) 
     stream.shutdown().await
 }
 
+fn token_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 fn authorized(cfg: &Config, auth: Option<&str>, query: &HashMap<String, String>) -> bool {
     let Some(token) = cfg.token.as_deref() else { return true };
     if let Some(v) = auth {
-        if v.strip_prefix("Bearer ").map(|t| t == token).unwrap_or(false) {
+        if v.strip_prefix("Bearer ").map(|t| token_eq(t, token)).unwrap_or(false) {
             return true;
         }
     }
-    query.get("token").map(|t| t == token).unwrap_or(false)
+    query.get("token").map(|t| token_eq(t, token)).unwrap_or(false)
 }
 
 fn parse_query(s: &str) -> HashMap<String, String> {

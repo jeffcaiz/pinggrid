@@ -74,8 +74,9 @@ function bootstrap(initial) {
 function buildSrcdoc({ html, js, css }, prefs) {
 	if (!html || !js || !css)
 		throw new Error('pinggrid-ui assets are not available');
+	const prefsJson = JSON.stringify(prefs).replace(/</g, '\\u003c');
 	const inject = `<head><meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}">` +
-		`<script>(${bootstrap.toString()})(${JSON.stringify(prefs)});</script>`;
+		`<script>(${bootstrap.toString()})(${prefsJson});</script>`;
 	return html
 		.replace('<head>', inject)
 		.replaceAll('./app.js', 'data:text/javascript;base64,' + js)
@@ -102,7 +103,7 @@ function attachFrameBridge(frame, onError) {
 			}
 			if (!Number.isSafeInteger(data?.id) || typeof data.path !== 'string')
 				return;
-			if (!/^\/api\/[A-Za-z0-9_\/?=&.%-]{0,1024}$/.test(data.path) || data.path.includes('..')) {
+			if (!/^\/api\/(targets|series)(\?[A-Za-z0-9_=&.%~+*'()!-]*)?$/.test(data.path)) {
 				port.postMessage({ id: data.id, error: 'Invalid API path' });
 				return;
 			}

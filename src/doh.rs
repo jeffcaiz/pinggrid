@@ -117,6 +117,9 @@ fn encode_query(id: u16, name: &str) -> Result<Vec<u8>, String> {
     q.extend_from_slice(&[0x01, 0x00]); // RD
     q.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
     q.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // AN, NS, AR
+    if name.len() > 253 {
+        return Err(format!("name too long {name:?}"));
+    }
     for label in name.split('.') {
         if label.is_empty() || label.len() > 63 {
             return Err(format!("bad name {name:?}"));

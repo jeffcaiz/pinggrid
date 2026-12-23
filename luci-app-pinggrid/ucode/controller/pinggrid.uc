@@ -42,11 +42,7 @@ function daemonConfig() {
 
 function proxy(path) {
 	if (type(path) != 'string' || length(path) > 2048 ||
-	    !match(path, /^\/api\/[A-Za-z0-9_\/?=&.%-]*$/))
-		die('invalid');
-	let q = index(path, '?');
-	let route = q >= 0 ? substr(path, 0, q) : path;
-	if (index(route, '..') >= 0)
+	    !match(path, /^\/api\/(targets|series)(\?[A-Za-z0-9_=&.%~+*'()!-]*)?$/))
 		die('invalid');
 
 	let cfg = daemonConfig();

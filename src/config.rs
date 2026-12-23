@@ -177,6 +177,9 @@ impl Config {
             if !(w.starts_with("http://") || w.starts_with("https://")) {
                 return Err("alert.webhook must be an http:// or https:// URL".into());
             }
+            if w.chars().any(|c| c.is_control() || c.is_whitespace()) || w.len() > 2048 {
+                return Err("alert.webhook contains whitespace/control characters or is too long".into());
+            }
         }
         if let Some(t) = &self.alert.timeout {
             parse_dur(t).map_err(|e| format!("alert.timeout: {e}"))?;
@@ -191,8 +194,36 @@ impl Config {
             if t.name.is_empty() || t.address.is_empty() {
                 return Err("target needs name and address".into());
             }
+            if t.name.chars().any(|c| c.is_control()) || t.name.len() > 128 {
+                return Err("target name contains control characters or is too long".into());
+            }
+            if out.iter().any(|s: &TargetSpec| s.name == t.name) {
+                return Err(format!("duplicate target name {}", t.name));
+            }
+            if t.address.len() > 1024 || t.address.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(format!("target {}: address contains whitespace/control characters or is too long", t.name));
+            }
             if t.probe == ProbeKind::Tcp && !t.address.contains(':') {
                 return Err(format!("target {}: tcp address must be host:port", t.name));
+            }
+            if interval.is_zero() {
+                return Err(format!("target {}: interval must be > 0", t.name));
+            }
+            if t.probe == ProbeKind::Icmp && interval.as_secs() < 1 {
+                return Err(format!("target {}: icmp interval must be at least 1s", t.name));
+            }
+            if timeout.is_zero() {
+                return Err(format!("target {}: timeout must be > 0", t.name));
+            }
+            if let Some(e) = &t.egress {
+                if let Some(d) = e.dscp {
+                    if d > 63 {
+                        return Err(format!("target {}: egress.dscp must be 0-63", t.name));
+                    }
+                }
+                if let Some(src) = &e.source {
+                    src.parse::<IpAddr>().map_err(|_| format!("target {}: bad egress.source {src:?}", t.name))?;
+                }
             }
             if t.ip.is_some() && t.doh.is_some() {
                 return Err(format!("target {}: ip and doh are mutually exclusive", t.name));
@@ -204,6 +235,9 @@ impl Config {
             if let Some(d) = &t.doh {
                 if !d.starts_with("https://") {
                     return Err(format!("target {}: doh must be an https:// URL", t.name));
+                }
+                if d.chars().any(|c| c.is_control() || c.is_whitespace()) || d.len() > 2048 {
+                    return Err(format!("target {}: doh URL contains whitespace/control characters or is too long", t.name));
                 }
             }
             let ta = t.alert.as_ref();
@@ -251,7 +285,11 @@ pub fn parse_dur(s: &str) -> Result<Duration, String> {
         "d" => 86400.0,
         _ => return Err(format!("bad duration unit in {s:?}")),
     };
-    Ok(Duration::from_secs_f64(n * mult))
+    let secs = n * mult;
+    if !secs.is_finite() || secs < 0.0 || secs > 1.0e9 {
+        return Err(format!("duration out of range {s:?}"));
+    }
+    Ok(Duration::from_secs_f64(secs))
 }
 
 fn default_listen() -> String {

@@ -223,12 +223,15 @@ fn recv_loop(sock: &Socket, states: Vec<Shared>) {
         };
         let src = from.as_socket().map(|a| a.ip());
         let b = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
-        if b.len() < 28 {
+        if b.len() < 28 || (b[0] >> 4) != 4 {
             continue;
         }
         let ihl = ((b[0] & 0x0f) * 4) as usize;
+        if ihl < 20 || ihl + 8 > b.len() {
+            continue;
+        }
         let i = &b[ihl..];
-        if i.len() < 8 || i[0] != 0 {
+        if i[0] != 0 {
             continue;
         }
         let id = u16::from_be_bytes([i[4], i[5]]);
