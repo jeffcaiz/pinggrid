@@ -27,6 +27,7 @@ struct TargetState {
     spec: TargetSpec,
     recv: Shared,
     sock: usize,
+    v6: bool,
     cycle_ts: u64,
     cycle_start: Instant,
     gap: Duration,
@@ -46,7 +47,7 @@ pub fn run(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
 #[allow(clippy::needless_range_loop)]
 fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
     let min_gap = specs.iter().map(|s| s.min_gap).max().unwrap_or(MIN_GAP).max(MIN_GAP);
-    let mut sockets: Vec<(Egress, Arc<Socket>)> = Vec::new();
+    let mut sockets: Vec<(Egress, bool, Arc<Socket>)> = Vec::new();
     let mut targets: Vec<TargetState> = Vec::new();
     for spec in specs {
         let dest = if let Some(ip) = spec.ip {
@@ -66,10 +67,16 @@ fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
             dlog!("icmp {}: cannot resolve {}", spec.name, spec.address);
             continue;
         };
-        let sock = match sockets.iter().position(|(e, _)| *e == spec.egress) {
+        let v6 = dest.is_ipv6();
+        let sock = match sockets.iter().position(|(e, v, _)| *e == spec.egress && *v == v6) {
             Some(i) => i,
             None => {
-                let s = match Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4)) {
+                let (domain, proto) = if v6 {
+                    (Domain::IPV6, Protocol::ICMPV6)
+                } else {
+                    (Domain::IPV4, Protocol::ICMPV4)
+                };
+                let s = match Socket::new(domain, Type::RAW, Some(proto)) {
                     Ok(s) => s,
                     Err(e) => {
                         dlog!("icmp {}: socket: {e}", spec.name);
@@ -80,7 +87,7 @@ fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
                     dlog!("icmp {}: egress: {e}", spec.name);
                     continue;
                 }
-                sockets.push((spec.egress.clone(), Arc::new(s)));
+                sockets.push((spec.egress.clone(), v6, Arc::new(s)));
                 sockets.len() - 1
             }
         };
@@ -92,6 +99,7 @@ fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
             spec,
             recv: Arc::new(Mutex::new(RecvState { dest: Some(dest), ..Default::default() })),
             sock,
+            v6,
             cycle_ts,
             cycle_start: now,
             gap,
@@ -104,13 +112,14 @@ fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
         return;
     }
     let states: Vec<Shared> = targets.iter().map(|t| t.recv.clone()).collect();
-    for (_, sock) in sockets.iter() {
+    for (_, v6, sock) in sockets.iter() {
         let states = states.clone();
         let sock = sock.clone();
+        let v6 = *v6;
         std::thread::Builder::new()
             .name("icmp-recv".into())
             .stack_size(64 * 1024)
-            .spawn(move || recv_loop(&sock, states))
+            .spawn(move || recv_loop(&sock, states, v6))
             .expect("spawn icmp recv thread");
     }
     let mut last_send: Option<Instant> = None;
@@ -169,19 +178,26 @@ fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
                 None => continue,
             };
             let seq = t.seq;
-            let mut pkt = vec![8u8, 0, 0, 0];
+            let mut pkt = if t.v6 {
+                // ICMPv6 echo request; the kernel computes the checksum for raw ICMPv6 sockets.
+                vec![128u8, 0, 0, 0]
+            } else {
+                vec![8u8, 0, 0, 0]
+            };
             pkt.extend((ti as u16).to_be_bytes());
             pkt.extend(seq.to_be_bytes());
             pkt.extend(std::iter::repeat_n(0x5a, 32));
-            let c = checksum(&pkt);
-            pkt[2..4].copy_from_slice(&c.to_be_bytes());
+            if !t.v6 {
+                let c = checksum(&pkt);
+                pkt[2..4].copy_from_slice(&c.to_be_bytes());
+            }
             let sa = SockAddr::from(SocketAddr::new(dest, 0));
             let t = &mut targets[ti];
             let at = Instant::now();
             {
                 let mut r = t.recv.lock().unwrap();
                 r.in_flight.push_back((seq, at));
-                if sockets[t.sock].1.send_to(&pkt, &sa).is_err() {
+                if sockets[t.sock].2.send_to(&pkt, &sa).is_err() {
                     r.in_flight.pop_back();
                 } else {
                     t.seq = t.seq.wrapping_add(1);
@@ -209,7 +225,7 @@ fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
     }
 }
 
-fn recv_loop(sock: &Socket, states: Vec<Shared>) {
+fn recv_loop(sock: &Socket, states: Vec<Shared>, v6: bool) {
     let mut buf = [MaybeUninit::<u8>::uninit(); 2048];
     loop {
         let (n, from) = match sock.recv_from(&mut buf) {
@@ -223,17 +239,26 @@ fn recv_loop(sock: &Socket, states: Vec<Shared>) {
         };
         let src = from.as_socket().map(|a| a.ip());
         let b = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
-        if b.len() < 28 || (b[0] >> 4) != 4 {
-            continue;
-        }
-        let ihl = ((b[0] & 0x0f) * 4) as usize;
-        if ihl < 20 || ihl + 8 > b.len() {
-            continue;
-        }
-        let i = &b[ihl..];
-        if i[0] != 0 {
-            continue;
-        }
+        let i = if v6 {
+            // Raw ICMPv6 sockets deliver the ICMPv6 message without an IPv6 header.
+            if b.len() < 8 || b[0] != 129 {
+                continue;
+            }
+            b
+        } else {
+            if b.len() < 28 || (b[0] >> 4) != 4 {
+                continue;
+            }
+            let ihl = ((b[0] & 0x0f) * 4) as usize;
+            if ihl < 20 || ihl + 8 > b.len() {
+                continue;
+            }
+            let i = &b[ihl..];
+            if i[0] != 0 {
+                continue;
+            }
+            i
+        };
         let id = u16::from_be_bytes([i[4], i[5]]);
         let seq = u16::from_be_bytes([i[6], i[7]]);
         dlog!("icmp recv from {:?} type={} id={} seq={}", src, i[0], id, seq);
@@ -254,7 +279,8 @@ fn resolve(host: &str) -> Option<IpAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Some(ip);
     }
-    (host, 0).to_socket_addrs().ok()?.map(|a| a.ip()).find(|ip| ip.is_ipv4())
+    let addrs: Vec<IpAddr> = (host, 0).to_socket_addrs().ok()?.map(|a| a.ip()).collect();
+    addrs.iter().find(|ip| ip.is_ipv4()).or_else(|| addrs.first()).copied()
 }
 
 fn checksum(b: &[u8]) -> u16 {

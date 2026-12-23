@@ -15,12 +15,8 @@ fn main() {
         let staging = sdk.join("staging_dir");
         let tgt = find_dir(&staging, "target-", |d| d.join("usr/include/mbedtls/ssl.h").exists())
             .expect("no staging_dir/target-*/ with mbedtls headers; build package/libs/mbedtls in the SDK first");
-        let arch = target.split('-').next().unwrap_or("");
-        let tc = find_dir(&staging, "toolchain-", |d| {
-            d.join("bin").join(format!("{arch}-openwrt-linux-musl-gcc")).exists()
-        })
-        .unwrap_or_else(|| panic!("no toolchain-{arch}* in {}", staging.display()));
-        let gcc = tc.join("bin").join(format!("{arch}-openwrt-linux-musl-gcc"));
+        let gcc = find_cross_gcc(&staging)
+            .unwrap_or_else(|| panic!("no *-openwrt-linux-musl*-gcc toolchain in {}", staging.display()));
         (gcc.to_string_lossy().into_owned(), tgt.join("usr/include"), Some(tgt.join("usr/lib")))
     } else {
         (
@@ -83,4 +79,29 @@ fn find_dir(parent: &Path, prefix: &str, ok: impl Fn(&Path) -> bool) -> Option<P
         .collect();
     dirs.sort();
     dirs.pop()
+}
+
+fn find_cross_gcc(staging: &Path) -> Option<PathBuf> {
+    for e in std::fs::read_dir(staging).ok()? {
+        let tc = e.ok()?.path();
+        let name = tc.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !tc.is_dir() || !name.starts_with("toolchain-") {
+            continue;
+        }
+        let mut bins: Vec<PathBuf> = std::fs::read_dir(tc.join("bin"))
+            .ok()?
+            .filter_map(|b| b.ok().map(|b| b.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.ends_with("-gcc") && n.contains("-openwrt-linux-musl"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        bins.sort();
+        if let Some(gcc) = bins.pop() {
+            return Some(gcc);
+        }
+    }
+    None
 }

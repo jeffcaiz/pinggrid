@@ -41,6 +41,22 @@ fn parse_address(addr: &str) -> Parsed {
         None => (rest, "/"),
     };
     let default_port = if tls { 443 } else { 80 };
+    if let Some(rest) = hp.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after.strip_prefix(':').filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+            let hostport = match port {
+                Some(p) => format!("[{host}]:{p}"),
+                None => format!("[{host}]:{default_port}"),
+            };
+            return Parsed {
+                tls,
+                hostport,
+                host: host.to_string(),
+                host_header: hp.to_string(),
+                path: path.to_string(),
+            };
+        }
+    }
     let port = hp.rsplit_once(':').and_then(|(_, p)| {
         if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
             Some(p)

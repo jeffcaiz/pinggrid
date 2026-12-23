@@ -1,6 +1,7 @@
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::AsRawFd;
 
-use socket2::{SockAddr, Socket};
+use socket2::{Domain, SockAddr, Socket};
 
 use crate::config::Egress;
 
@@ -13,8 +14,26 @@ pub fn apply(sock: &Socket, e: &Egress) -> std::io::Result<()> {
     }
     let tos = e.tos.or_else(|| e.dscp.map(|d| d << 2));
     if let Some(tos) = tos {
-        if sock.domain().unwrap_or(socket2::Domain::IPV4) == socket2::Domain::IPV4 {
-            sock.set_tos_v4(tos as u32)?;
+        match sock.domain().unwrap_or(Domain::IPV4) {
+            Domain::IPV4 => {
+                sock.set_tos_v4(tos as u32)?;
+            }
+            Domain::IPV6 => {
+                let val = tos as libc::c_int;
+                let rc = unsafe {
+                    libc::setsockopt(
+                        sock.as_raw_fd(),
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_TCLASS,
+                        &val as *const _ as *const libc::c_void,
+                        std::mem::size_of_val(&val) as libc::socklen_t,
+                    )
+                };
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            _ => {}
         }
     }
     if let Some(src) = &e.source {

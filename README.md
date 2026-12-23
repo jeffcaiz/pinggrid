@@ -4,7 +4,7 @@ Embedded-first latency monitor (SmokePing-like): ICMP / TCP / HTTP(S) probes wit
 
 ## Features
 
-- **Probes**: ICMP (single scheduler, >=20 ms spacing between any two packets), TCP connect, HTTP/HTTPS time-to-first-byte.
+- **Probes**: ICMP (ICMPv4 and ICMPv6 raw sockets, single scheduler with >=20 ms spacing between any two packets), TCP connect, HTTP/HTTPS time-to-first-byte. IPv6 works for all three (URL literals like `https://[2001:db8::1]/` and `ip = "2001:db8::1"` are supported).
 - **HTTPS**: uses the system mbedTLS through a small C shim (`src/tls_shim.c`) and the system CA bundle, so TLS only costs a few KB of binary. Per-target `insecure` skips certificate verification for probing only (webhooks always verify).
 - **Egress per target**: bind device, fwmark, DSCP/TOS, source IP.
 - **Resolution**: system DNS by default; optional `ip = "x.x.x.x"` pinning (hostname kept for SNI/Host/cert) or `doh = "https://<ip>/dns-query"` over the target's own egress.
@@ -72,7 +72,22 @@ rustup default 1.100.1
 ls dist/*.apk
 ```
 
-`tools/build-openwrt.sh` builds the dynamic aarch64/musl daemon (system mbedTLS, PIE, sstrip + UPX LZMA, ~167 KB), `tools/build-apk.sh` then builds all three packages. The scripts currently target `aarch64_cortex-a53` (mediatek/filogic); other CPU archs need the corresponding SDK and path adjustments.
+Supported package architectures (`OPENWRT_ARCH`, default `aarch64_cortex-a53`):
+
+| `OPENWRT_ARCH` | Rust target | OpenWrt SDK target | Devices (24.10/25.12/current) |
+|---|---|---|---|
+| `aarch64_cortex-a53` | `aarch64-unknown-linux-musl` | `mediatek/filogic` | 320 (mediatek/filogic, qualcommax, ...) |
+| `x86_64` | `x86_64-unknown-linux-musl` | `x86/64` | 50 |
+| `arm_cortex-a7_neon-vfpv4` | `armv7-unknown-linux-musleabihf` | `ipq40xx/generic` | 148 (ipq40xx, sunxi/cortexa7, ...) |
+
+`tools/build-openwrt.sh` builds the dynamic musl daemon for the selected architecture (system mbedTLS, PIE, sstrip + UPX LZMA, ~165–185 KB), `tools/build-apk.sh` then builds all three packages and writes `dist/<name>-<version>-<arch>.apk`:
+
+```sh
+OPENWRT_ARCH=x86_64 ./tools/build-apk.sh
+OPENWRT_ARCH=arm_cortex-a7_neon-vfpv4 ./tools/build-apk.sh
+```
+
+Other CPU archs (mips/mipsel — the largest ToH share — are Rust tier 3 and need separate build-std validation) can be added in `tools/arch.sh`, `build.rs`, `.cargo/config.toml` and the workflow matrix.
 
 On the router:
 
@@ -86,9 +101,9 @@ The service reads `/etc/config/pinggrid`. Configure targets and options from **S
 
 ## GitHub Actions
 
-`.github/workflows/build.yml` builds the three apks on every push/PR and uploads them as artifacts. Pushing a `v*` tag also creates/updates a GitHub Release with the apks and `SHA256SUMS`.
+`.github/workflows/build.yml` builds all three architectures in a matrix on every push/PR and uploads the apks as artifacts. Pushing a `v*` tag also creates/updates a GitHub Release with all apks and `SHA256SUMS` (artifact names include the package architecture).
 
-The workflow downloads the pinned OpenWrt 25.12.6 SDK and UPX 5.2.0, compiles mbedTLS in the SDK staging tree, installs Rust 1.100.1 + `rust-src`, and runs `tools/build-apk.sh`. Packages are unsigned; install with `apk add --allow-untrusted`.
+Each matrix job downloads the pinned OpenWrt 25.12.6 SDK and UPX 5.2.0, compiles mbedTLS in the SDK staging tree, installs Rust 1.100.1 + `rust-src`, and runs `tools/build-apk.sh` with the matching `OPENWRT_ARCH`. Packages are unsigned; install with `apk add --allow-untrusted`.
 
 ## Notes and trade-offs
 

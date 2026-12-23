@@ -258,12 +258,21 @@ fn parse_url(url: &str) -> Result<Url, String> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let (host, port) = match hp.rsplit_once(':') {
-        Some((h, p)) => match p.parse::<u16>() {
-            Ok(port) => (h.to_string(), port),
-            Err(_) => (hp.to_string(), if tls { 443 } else { 80 }),
-        },
-        None => (hp.to_string(), if tls { 443 } else { 80 }),
+    let (host, port) = if let Some(rest) = hp.strip_prefix('[') {
+        if let Some((h, after)) = rest.split_once(']') {
+            let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()).unwrap_or(if tls { 443 } else { 80 });
+            (h.to_string(), port)
+        } else {
+            (hp.to_string(), if tls { 443 } else { 80 })
+        }
+    } else {
+        match hp.rsplit_once(':') {
+            Some((h, p)) => match p.parse::<u16>() {
+                Ok(port) => (h.to_string(), port),
+                Err(_) => (hp.to_string(), if tls { 443 } else { 80 }),
+            },
+            None => (hp.to_string(), if tls { 443 } else { 80 }),
+        }
     };
     if host.is_empty() {
         return Err("alert.webhook has empty host".into());

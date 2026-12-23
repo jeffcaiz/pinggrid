@@ -13,11 +13,29 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64_cortex-a53
+            rust_target: aarch64-unknown-linux-musl
+            sdk_url: https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/openwrt-sdk-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            sdk_sha256: 1c04ac47bdfc361d6aab299eb520d570e368013dedcb8d29cf39dc7168ae642e
+            sdk_staging: target-aarch64_cortex-a53_musl
+          - arch: x86_64
+            rust_target: x86_64-unknown-linux-musl
+            sdk_url: https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            sdk_sha256: 1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc
+            sdk_staging: target-x86_64_musl
+          - arch: arm_cortex-a7_neon-vfpv4
+            rust_target: armv7-unknown-linux-musleabihf
+            sdk_url: https://downloads.openwrt.org/releases/25.12.6/targets/ipq40xx/generic/openwrt-sdk-25.12.6-ipq40xx-generic_gcc-14.3.0_musl_eabi.Linux-x86_64.tar.zst
+            sdk_sha256: 72b2a064190a46b8026e192e29b8ff357dc040850eb3309573124509acbb8a05
+            sdk_staging: target-arm_cortex-a7+neon-vfpv4_musl_eabi
     env:
       OPENWRT_RELEASE: 25.12.6
-      OPENWRT_SDK_URL: https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/openwrt-sdk-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
-      OPENWRT_SDK_SHA256: 1c04ac47bdfc361d6aab299eb520d570e368013dedcb8d29cf39dc7168ae642e
+      OPENWRT_ARCH: ${{ matrix.arch }}
       RUST_TOOLCHAIN: 1.100.1
       UPX_URL: https://github.com/upx/upx/releases/download/v5.2.0/upx-5.2.0-amd64_linux.tar.xz
       UPX_SHA256: 3db5d3294707439db97866feab8d75d800f028f48481a40547411824da4288a1
@@ -29,10 +47,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ca-certificates curl rsync xz-utils zstd
 
-      - name: Install Rust toolchain and rust-src
+      - name: Install Rust toolchain, rust-src and target
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-src
           rustup default "$RUST_TOOLCHAIN"
+          rustup target add "${{ matrix.rust_target }}"
           rustc --version
 
       - name: Install UPX
@@ -45,16 +64,21 @@ jobs:
           "$HOME/.local/upx/upx" --version
 
       - name: Download OpenWrt SDK
+        env:
+          SDK_URL: ${{ matrix.sdk_url }}
+          SDK_SHA256: ${{ matrix.sdk_sha256 }}
         run: |
           mkdir -p /tmp/sdk
-          curl -fsSL "$OPENWRT_SDK_URL" -o /tmp/sdk/sdk.tar.zst
-          echo "$OPENWRT_SDK_SHA256  /tmp/sdk/sdk.tar.zst" | sha256sum -c -
+          curl -fsSL "$SDK_URL" -o /tmp/sdk/sdk.tar.zst
+          echo "$SDK_SHA256  /tmp/sdk/sdk.tar.zst" | sha256sum -c -
           tar --zstd -xf /tmp/sdk/sdk.tar.zst -C /tmp/sdk
           SDK=$(ls -d /tmp/sdk/openwrt-sdk-* | head -1)
           test -n "$SDK"
           echo "OPENWRT_SDK=$SDK" >> "$GITHUB_ENV"
 
       - name: Build mbedTLS in SDK staging
+        env:
+          SDK_STAGING: ${{ matrix.sdk_staging }}
         run: |
           curl -fsSL "https://codeload.github.com/openwrt/openwrt/tar.gz/refs/tags/v${OPENWRT_RELEASE}" -o /tmp/openwrt-src.tar.gz
           rm -rf /tmp/openwrt-src "$OPENWRT_SDK/package/libs/mbedtls"
@@ -64,11 +88,30 @@ jobs:
           cd "$OPENWRT_SDK"
           make defconfig
           make package/libs/mbedtls/compile -j"$(nproc)"
-          test -f staging_dir/target-aarch64_cortex-a53_musl/usr/include/mbedtls/ssl.h
-          test -f staging_dir/target-aarch64_cortex-a53_musl/usr/lib/libmbedtls.so
+          test -f "staging_dir/$SDK_STAGING/usr/include/mbedtls/ssl.h"
+          test -f "staging_dir/$SDK_STAGING/usr/lib/libmbedtls.so"
 
       - name: Build packages
         run: ./tools/build-apk.sh
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-apks-${{ matrix.arch }}
+          path: dist/*.apk
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: openwrt-apks-*
+          merge-multiple: true
 
       - name: Checksums
         run: |
@@ -76,15 +119,7 @@ jobs:
           sha256sum *.apk > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: openwrt-apks
-          path: dist/*.apk
-          if-no-files-found: error
-
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
