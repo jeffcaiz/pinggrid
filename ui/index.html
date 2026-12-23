@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pinggrid</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>pinggrid</h1>
+  <nav id="ranges">
+    <button data-bucket="raw" data-window="7200" class="on">2 小时</button>
+    <button data-bucket="1m" data-window="21600">6 小时</button>
+    <button data-bucket="5m" data-window="172800">2 天</button>
+    <button data-bucket="1h" data-window="7776000">90 天</button>
+  </nav>
+</header>
+<main id="groups"></main>
+<script src="/app.js"></script>
+</body>
+</html>

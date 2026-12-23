@@ -1,0 +1,10 @@
+# Primary OpenWrt build: dynamic aarch64/musl linked with the OpenWrt SDK
+# toolchain (gcc 14.3, musl) and the SDK-built libmbedtls. The linker and
+# mbedTLS paths are resolved from the SDK by build.rs / tools/build-openwrt.sh
+# (set OPENWRT_SDK or use the default /tmp/sdk/openwrt-sdk-*).
+[target.aarch64-unknown-linux-musl]
+rustflags = [
+  "-C", "link-self-contained=no",
+  "-C", "target-feature=-crt-static",
+  "-C", "link-arg=-Wl,--allow-shlib-undefined",
+]
