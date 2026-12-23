@@ -42,7 +42,7 @@ function daemonConfig() {
 
 function proxy(path) {
 	if (type(path) != 'string' || length(path) > 2048 ||
-	    !match(path, /^\/api\/(targets|series)(\?[A-Za-z0-9_=&.%~+*'()!-]*)?$/))
+	    !match(path, /^\/api\/(targets|series|status)(\?[A-Za-z0-9_=&.%~+*'()!-]*)?$/))
 		die('invalid');
 
 	let cfg = daemonConfig();
@@ -123,8 +123,10 @@ return {
 				return;
 			}
 			if (envelope?.assets === true) {
-				let html = readfile(ASSETS_ROOT + 'index.html');
-				let js = readfile(ASSETS_ROOT + 'app.js');
+				if (envelope.page != null && envelope.page != 'status') die('invalid');
+				let status = envelope.page === 'status';
+				let html = readfile(ASSETS_ROOT + (status ? 'status.html' : 'index.html'));
+				let js = readfile(ASSETS_ROOT + (status ? 'status.js' : 'app.js'));
 				let css = readfile(ASSETS_ROOT + 'style.css');
 				if (html == null || js == null || css == null) die('assets');
 				http.write_json({ html, js: b64enc(js), css: b64enc(css) });

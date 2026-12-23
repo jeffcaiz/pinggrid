@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PingGrid Status</title>
+<meta name="pinggrid-api-base" content="">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="conn-dot" id="conn-dot"></span>
+    <h1>PingGrid</h1>
+    <span class="sub" id="updated"></span>
+  </div>
+  <div class="controls">
+    <a class="icon-btn nav-link" href="./index.html">Dashboard</a>
+    <button id="refresh" class="icon-btn" title="立即刷新" aria-label="刷新">刷新</button>
+  </div>
+</header>
+<main id="status" class="status-page"><div class="sub">加载中…</div></main>
+<div id="token-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="token-title">
+  <form id="token-form" class="modal-card token-card">
+    <h2 id="token-title">需要访问令牌</h2>
+    <p class="sub" id="token-msg">输入配置中的 token（也可用 ?token=... 打开页面）。</p>
+    <input id="token-input" type="password" placeholder="token" autocomplete="off">
+    <div class="row"><button type="submit" class="primary">确定</button></div>
+  </form>
+</div>
+<script src="./config.js"></script>
+<script src="./status.js"></script>
+</body>
+</html>

@@ -32,6 +32,11 @@ const valid = {
 	duration: optional(function(sid, value) {
 		return DUR_RE.test(value) ? true : _('Invalid duration (e.g. 20s, 500ms, 5m)');
 	}),
+	positiveDuration: optional(function(sid, value) {
+		if (!DUR_RE.test(value))
+			return _('Invalid duration (e.g. 20s, 500ms, 5m)');
+		return (+value > 0) ? true : _('Must be greater than 0');
+	}),
 	noSpace: optional(function(sid, value) {
 		return (BAD_CHARS.test(value) || value.length > 256) ? _('Must not contain whitespace/control characters') : true;
 	}),
@@ -59,6 +64,38 @@ const valid = {
 	doh: optional(function(sid, value) {
 		if (BAD_CHARS.test(value) || !/^https:\/\/\S+$/.test(value))
 			return _('Must be an https:// URL without whitespace');
+		return true;
+	}),
+	statusSpec: optional(function(sid, value) {
+		const parts = value.split(',');
+		for (const raw of parts) {
+			const part = raw.trim();
+			const m = /^([0-9]{3})(?:-([0-9]{3}))?$/.exec(part);
+			if (!m)
+				return _('Use codes or ranges, e.g. 200-299 or 200,204');
+			const a = +m[1], b = m[2] ? +m[2] : a;
+			if (a < 100 || a > 599 || b < 100 || b > 599 || a > b)
+				return _('Status codes must be within 100-599');
+		}
+		return true;
+	}),
+	userAgent: optional(function(sid, value) {
+		if (value.length > 512 || /[^ -~]/.test(value))
+			return _('Must be printable ASCII, max 512 bytes');
+		return true;
+	}),
+	headerLine: optional(function(sid, value) {
+		const pos = value.indexOf(':');
+		if (pos <= 0)
+			return _('Use "Name: value"');
+		const name = value.slice(0, pos).trim();
+		const val = value.slice(pos + 1).trim();
+		if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/.test(name))
+			return _('Invalid header name');
+		if (/^(host|connection|content-length|transfer-encoding|user-agent)$/i.test(name))
+			return _('Header is managed by PingGrid');
+		if (val.length > 1024 || /[^\x20-\x7e\t]/.test(val))
+			return _('Invalid header value');
 		return true;
 	}),
 	group: function(sid, value) {
@@ -111,7 +148,7 @@ function addTargetSection(m, groupName) {
 	o = s.option(form.Value, 'interval', _('Interval'));
 	o.modalonly = true;
 	o.rmempty = true;
-	o.validate = valid.duration;
+	o.validate = valid.positiveDuration;
 	o = s.option(form.Value, 'count', _('Probes per cycle'));
 	o.modalonly = true;
 	o.rmempty = true;
@@ -119,7 +156,7 @@ function addTargetSection(m, groupName) {
 	o = s.option(form.Value, 'timeout', _('Timeout'));
 	o.modalonly = true;
 	o.rmempty = true;
-	o.validate = valid.duration;
+	o.validate = valid.positiveDuration;
 	o = s.option(form.Value, 'min_gap', _('Minimum spacing'));
 	o.modalonly = true;
 	o.rmempty = true;
@@ -136,6 +173,30 @@ function addTargetSection(m, groupName) {
 	o.modalonly = true;
 	o.rmempty = true;
 	o.validate = valid.doh;
+	o = s.option(form.ListValue, 'method', _('HTTP method'));
+	o.value('get', 'GET');
+	o.value('head', 'HEAD');
+	o.default = 'get';
+	o.modalonly = true;
+	o.rmempty = true;
+	o = s.option(form.Value, 'expect_status', _('Expected HTTP status'), _('Optional: 200-299 or 200,204. Leave empty to accept any HTTP status.'));
+	o.modalonly = true;
+	o.rmempty = true;
+	o.placeholder = '200-299';
+	o.validate = valid.statusSpec;
+	o = s.option(form.Flag, 'follow_redirects', _('Follow HTTP redirects'), _('Up to 3 hops; custom headers are dropped on cross-origin redirects.'));
+	o.modalonly = true;
+	o.default = false;
+	o.rmempty = false;
+	o = s.option(form.Value, 'user_agent', _('HTTP User-Agent'));
+	o.modalonly = true;
+	o.rmempty = true;
+	o.placeholder = 'pinggrid';
+	o.validate = valid.userAgent;
+	o = s.option(form.DynamicList, 'header', _('HTTP headers'), _('Each entry is "Name: value". Host/Connection/Content-Length/Transfer-Encoding/User-Agent are managed by PingGrid.'));
+	o.modalonly = true;
+	o.rmempty = true;
+	o.validate = valid.headerLine;
 	o = s.option(form.Flag, 'alert_enabled', _('Alerts enabled'));
 	o.modalonly = true;
 	o.default = true;

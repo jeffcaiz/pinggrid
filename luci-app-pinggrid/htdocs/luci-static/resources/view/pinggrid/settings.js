@@ -31,6 +31,11 @@ const valid = {
 	duration: optional(function(sid, value) {
 		return DUR_RE.test(value) ? true : _('Invalid duration (e.g. 20s, 500ms, 5m)');
 	}),
+	positiveDuration: optional(function(sid, value) {
+		if (!DUR_RE.test(value))
+			return _('Invalid duration (e.g. 20s, 500ms, 5m)');
+		return (+value > 0) ? true : _('Must be greater than 0');
+	}),
 	noSpace: optional(function(sid, value) {
 		return (BAD_CHARS.test(value) || value.length > 256) ? _('Must not contain whitespace/control characters') : true;
 	}),
@@ -91,7 +96,7 @@ return view.extend({
 		o = s.option(form.Value, 'flush_interval', _('Flush interval'));
 		o.placeholder = '1m';
 		o.rmempty = true;
-		o.validate = valid.duration;
+		o.validate = valid.positiveDuration;
 		o = s.option(form.Flag, 'fsync', _('fsync on flush'));
 		o.default = true;
 		o.rmempty = false;

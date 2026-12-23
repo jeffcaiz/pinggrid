@@ -23,6 +23,19 @@
       ]
     }
   },
+  "admin/services/pinggrid/status": {
+    "title": "Status",
+    "order": 15,
+    "action": {
+      "type": "view",
+      "path": "pinggrid/status"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-pinggrid"
+      ]
+    }
+  },
   "admin/services/pinggrid/proxy": {
     "action": {
       "type": "function",

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -67,8 +68,12 @@ pub struct StorageConfig {
 
 impl StorageConfig {
     pub fn parsed(&self) -> Result<(Duration, bool, Duration, Duration, Duration), String> {
+        let flush = parse_dur(self.flush_interval.as_deref().unwrap_or("1m"))?;
+        if flush.is_zero() {
+            return Err("storage.flush_interval must be > 0".into());
+        }
         Ok((
-            parse_dur(self.flush_interval.as_deref().unwrap_or("1m"))?,
+            flush,
             self.fsync.unwrap_or(true),
             parse_dur(self.raw_retention.as_deref().unwrap_or("6h"))?,
             parse_dur(self.r5m_retention.as_deref().unwrap_or("7d"))?,
@@ -111,6 +116,11 @@ pub struct Target {
     pub insecure: Option<bool>,
     pub ip: Option<String>,
     pub doh: Option<String>,
+    pub method: Option<HttpMethod>,
+    pub expect_status: Option<String>,
+    pub follow_redirects: Option<bool>,
+    pub user_agent: Option<String>,
+    pub headers: Option<BTreeMap<String, String>>,
     pub alert: Option<TargetAlert>,
     pub egress: Option<Egress>,
 }
@@ -121,6 +131,81 @@ pub enum ProbeKind {
     Icmp,
     Tcp,
     Http,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HttpMethod {
+    #[default]
+    Get,
+    Head,
+}
+
+impl HttpMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HttpMethod::Get => "GET",
+            HttpMethod::Head => "HEAD",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusMatcher {
+    ranges: Vec<(u16, u16)>,
+}
+
+impl StatusMatcher {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let mut ranges = Vec::new();
+        for part in s.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                return Err(format!("empty item in expect_status {s:?}"));
+            }
+            let (a, b) = match part.split_once('-') {
+                Some((a, b)) => {
+                    if b.contains('-') {
+                        return Err(format!("bad expect_status range {part:?}"));
+                    }
+                    (a.trim(), b.trim())
+                }
+                None => (part, part),
+            };
+            let a: u16 = a.parse().map_err(|_| format!("bad expect_status value {part:?}"))?;
+            let b: u16 = b.parse().map_err(|_| format!("bad expect_status value {part:?}"))?;
+            if !(100..=599).contains(&a) || !(100..=599).contains(&b) || a > b {
+                return Err(format!("expect_status range must be within 100-599: {part:?}"));
+            }
+            ranges.push((a, b));
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(u16, u16)> = Vec::new();
+        for (a, b) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if a <= last.1.saturating_add(1) {
+                    last.1 = last.1.max(b);
+                    continue;
+                }
+            }
+            merged.push((a, b));
+        }
+        Ok(Self { ranges: merged })
+    }
+
+    pub fn matches(&self, code: u16) -> bool {
+        self.ranges.iter().any(|&(a, b)| code >= a && code <= b)
+    }
+}
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn valid_header_value(value: &str) -> bool {
+    value.len() <= 1024 && value.bytes().all(|b| (0x20..=0x7e).contains(&b) || b == b'\t')
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
@@ -145,6 +230,11 @@ pub struct TargetSpec {
     pub insecure: bool,
     pub ip: Option<IpAddr>,
     pub doh: Option<String>,
+    pub method: HttpMethod,
+    pub expect_status: Option<StatusMatcher>,
+    pub follow_redirects: bool,
+    pub user_agent: String,
+    pub headers: Vec<(String, String)>,
     pub alert: Option<AlertRule>,
     pub egress: Egress,
 }
@@ -184,7 +274,10 @@ impl Config {
             }
         }
         if let Some(t) = &self.alert.timeout {
-            parse_dur(t).map_err(|e| format!("alert.timeout: {e}"))?;
+            let d = parse_dur(t).map_err(|e| format!("alert.timeout: {e}"))?;
+            if d.is_zero() {
+                return Err("alert.timeout must be > 0".into());
+            }
         }
         if let Some(o) = &self.cors_origin {
             if o != "*" && !(o.starts_with("http://") || o.starts_with("https://")) {
@@ -258,6 +351,53 @@ impl Config {
             check_threshold(&format!("target {}", t.name), loss_pct, median_ms)?;
             let for_cycles = ta.and_then(|a| a.for_cycles).or(self.alert.for_cycles).unwrap_or(3).max(1);
             let recover_cycles = ta.and_then(|a| a.recover_cycles).or(self.alert.recover_cycles).unwrap_or(3).max(1);
+            let method = t.method.unwrap_or_default();
+            let expect_status = match &t.expect_status {
+                Some(s) => Some(
+                    StatusMatcher::parse(s)
+                        .map_err(|e| format!("target {}: {e}", t.name))?,
+                ),
+                None => None,
+            };
+            let follow_redirects = t.follow_redirects.unwrap_or(false);
+            let user_agent = t.user_agent.clone().unwrap_or_else(|| "pinggrid".into());
+            if user_agent.is_empty()
+                || user_agent.len() > 512
+                || !user_agent.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            {
+                return Err(format!(
+                    "target {}: user_agent must be non-empty printable ASCII (<= 512 bytes)",
+                    t.name
+                ));
+            }
+            let mut headers = Vec::new();
+            if let Some(map) = &t.headers {
+                if map.len() > 16 {
+                    return Err(format!("target {}: too many HTTP headers (max 16)", t.name));
+                }
+                for (name, value) in map {
+                    if !valid_header_name(name) {
+                        return Err(format!("target {}: invalid HTTP header name {name:?}", t.name));
+                    }
+                    let lower = name.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "host" | "connection" | "content-length" | "transfer-encoding" | "user-agent"
+                    ) {
+                        return Err(format!(
+                            "target {}: HTTP header {name:?} is managed by PingGrid",
+                            t.name
+                        ));
+                    }
+                    if !valid_header_value(value) {
+                        return Err(format!(
+                            "target {}: invalid value for HTTP header {name:?}",
+                            t.name
+                        ));
+                    }
+                    headers.push((name.clone(), value.clone()));
+                }
+            }
             let alert = if enabled && (loss_pct.is_some() || median_ms.is_some()) {
                 Some(AlertRule { loss_pct, median_ms, for_cycles, recover_cycles })
             } else {
@@ -275,6 +415,11 @@ impl Config {
                 insecure: t.insecure.unwrap_or(false),
                 ip,
                 doh: t.doh.clone(),
+                method,
+                expect_status,
+                follow_redirects,
+                user_agent,
+                headers,
                 alert,
                 egress: t.egress.clone().unwrap_or_default(),
             });

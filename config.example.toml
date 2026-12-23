@@ -24,6 +24,14 @@
 #   doh     : optional, resolve the target hostname via this DoH server, e.g.
 #             "https://223.5.5.5/dns-query" (use an IP literal; queried over the target's
 #             egress; mutually exclusive with ip)
+#   method  : http targets: get (default) or head
+#   expect_status : optional accepted status codes/ranges, e.g. "200-299" or "200,204";
+#             default accepts any valid HTTP response (reachability probe)
+#   follow_redirects : http targets: follow 301/302/303/307/308 up to 3 hops (default false);
+#             custom headers are kept only for same-origin redirects
+#   user_agent : optional HTTP User-Agent (default "pinggrid", printable ASCII, <= 512 bytes)
+#   [target.headers] : optional extra HTTP request headers; Host/Connection/Content-Length/
+#             Transfer-Encoding/User-Agent cannot be overridden
 #   egress  : optional, how the probe leaves this host
 #     device : bind to interface (SO_BINDTODEVICE)
 #     mark   : fwmark (SO_MARK)
@@ -80,6 +88,12 @@ group = "WAN"
 address = "https://cp.cloudflare.com/"
 probe = "http"
 count = 3
+# method = "head"
+# expect_status = "200-399"
+# follow_redirects = true
+# user_agent = "pinggrid/0.1"
+# [target.headers]
+# Accept = "text/html"
 
 [[target]]
 name = "via-tunnel"

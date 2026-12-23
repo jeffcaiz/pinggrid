@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,9 @@ use crate::log::dlog;
 use crate::store::{Sample, StoreHandle};
 
 pub const MIN_GAP: Duration = Duration::from_millis(20);
+const RETRY_MIN: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+const DNS_REFRESH: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 struct RecvState {
@@ -22,9 +26,11 @@ struct RecvState {
 }
 
 type Shared = Arc<Mutex<RecvState>>;
+type ResolveResult = (usize, Result<IpAddr, String>);
 
 struct TargetState {
     spec: TargetSpec,
+    slot: usize,
     recv: Shared,
     sock: usize,
     v6: bool,
@@ -34,6 +40,15 @@ struct TargetState {
     next_send: Instant,
     seq: u16,
     sent_total: u16,
+    next_refresh: Option<Instant>,
+}
+
+struct SlotState {
+    spec: TargetSpec,
+    active: Option<usize>,
+    resolving: bool,
+    next_attempt: Instant,
+    retry: Duration,
 }
 
 pub fn run(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
@@ -46,87 +61,174 @@ pub fn run(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
 
 #[allow(clippy::needless_range_loop)]
 fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
-    let min_gap = specs.iter().map(|s| s.min_gap).max().unwrap_or(MIN_GAP).max(MIN_GAP);
-    let mut sockets: Vec<(Egress, bool, Arc<Socket>)> = Vec::new();
-    let mut targets: Vec<TargetState> = Vec::new();
-    for spec in specs {
-        let dest = if let Some(ip) = spec.ip {
-            Some(ip)
-        } else if let Some(doh) = &spec.doh {
-            match crate::doh::resolve_a(doh, &spec.address, &spec.egress, spec.timeout, &ca) {
-                Ok(ip) => Some(ip),
-                Err(e) => {
-                    dlog!("icmp {}: doh {doh}: {e}", spec.name);
-                    None
-                }
-            }
-        } else {
-            resolve(&spec.address)
-        };
-        let Some(dest) = dest else {
-            dlog!("icmp {}: cannot resolve {}", spec.name, spec.address);
-            continue;
-        };
-        let v6 = dest.is_ipv6();
-        let sock = match sockets.iter().position(|(e, v, _)| *e == spec.egress && *v == v6) {
-            Some(i) => i,
-            None => {
-                let (domain, proto) = if v6 {
-                    (Domain::IPV6, Protocol::ICMPV6)
-                } else {
-                    (Domain::IPV4, Protocol::ICMPV4)
-                };
-                let s = match Socket::new(domain, Type::RAW, Some(proto)) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        dlog!("icmp {}: socket: {e}", spec.name);
-                        continue;
-                    }
-                };
-                if let Err(e) = egress::apply(&s, &spec.egress) {
-                    dlog!("icmp {}: egress: {e}", spec.name);
-                    continue;
-                }
-                sockets.push((spec.egress.clone(), v6, Arc::new(s)));
-                sockets.len() - 1
-            }
-        };
-        let now = Instant::now();
-        let interval = spec.interval;
-        let cycle_ts = cycle_ts() / interval.as_secs() * interval.as_secs();
-        let gap = interval / spec.count.max(1) as u32;
-        targets.push(TargetState {
-            spec,
-            recv: Arc::new(Mutex::new(RecvState { dest: Some(dest), ..Default::default() })),
-            sock,
-            v6,
-            cycle_ts,
-            cycle_start: now,
-            gap,
-            next_send: now,
-            seq: 0,
-            sent_total: 0,
-        });
-    }
-    if targets.is_empty() {
+    if specs.is_empty() || specs.len() > u16::MAX as usize {
         return;
     }
-    let states: Vec<Shared> = targets.iter().map(|t| t.recv.clone()).collect();
-    for (_, v6, sock) in sockets.iter() {
-        let states = states.clone();
-        let sock = sock.clone();
-        let v6 = *v6;
-        std::thread::Builder::new()
-            .name("icmp-recv".into())
-            .stack_size(64 * 1024)
-            .spawn(move || recv_loop(&sock, states, v6))
-            .expect("spawn icmp recv thread");
-    }
+    let min_gap = specs.iter().map(|s| s.min_gap).max().unwrap_or(MIN_GAP).max(MIN_GAP);
+    let mut sockets: Vec<(Egress, bool, Arc<Socket>)> = Vec::new();
+    let mut active: Vec<TargetState> = Vec::new();
+    let states: Arc<Mutex<Vec<Option<Shared>>>> = Arc::new(Mutex::new(vec![None; specs.len()]));
+    let (rtx, rrx) = mpsc::channel::<ResolveResult>();
+    let mut slots: Vec<SlotState> = specs
+        .into_iter()
+        .map(|spec| SlotState {
+            spec,
+            active: None,
+            resolving: false,
+            next_attempt: Instant::now(),
+            retry: RETRY_MIN,
+        })
+        .collect();
     let mut last_send: Option<Instant> = None;
     loop {
         let now = Instant::now();
+        loop {
+            match rrx.try_recv() {
+                Ok((slot_idx, res)) => {
+                    if let Some(slot) = slots.get_mut(slot_idx) {
+                        slot.resolving = false;
+                        let name = slot.spec.name.clone();
+                        let active_idx = slot.active;
+                        match active_idx {
+                            None => match res {
+                                Ok(dest) => {
+                                    let v6 = dest.is_ipv6();
+                                    let egress = slot.spec.egress.clone();
+                                    match ensure_socket(&mut sockets, &states, &egress, v6) {
+                                        Ok(sock) => {
+                                            let recv = Arc::new(Mutex::new(RecvState {
+                                                dest: Some(dest),
+                                                ..Default::default()
+                                            }));
+                                            states.lock().unwrap()[slot_idx] = Some(recv.clone());
+                                            let interval = slot.spec.interval;
+                                            let cycle_ts = cycle_ts() / interval.as_secs() * interval.as_secs();
+                                            let gap = interval / slot.spec.count.max(1) as u32;
+                                            let next_refresh = if needs_refresh(&slot.spec) {
+                                                Some(now + DNS_REFRESH)
+                                            } else {
+                                                None
+                                            };
+                                            active.push(TargetState {
+                                                spec: slot.spec.clone(),
+                                                slot: slot_idx,
+                                                recv,
+                                                sock,
+                                                v6,
+                                                cycle_ts,
+                                                cycle_start: now,
+                                                gap,
+                                                next_send: now,
+                                                seq: 0,
+                                                sent_total: 0,
+                                                next_refresh,
+                                            });
+                                            slot.active = Some(active.len() - 1);
+                                            slot.retry = RETRY_MIN;
+                                            slot.next_attempt = now;
+                                            {
+                                                let mut st = store.lock().unwrap();
+                                                st.clear_error(&name);
+                                                st.set_resolved(&name, dest);
+                                            }
+                                            dlog!("icmp {name}: active on {dest}");
+                                        }
+                                        Err(e) => {
+                                            store.lock().unwrap().set_error(&name, format!("icmp {name}: {e}"));
+                                            schedule_retry(slot, now);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    dlog!("icmp {name}: {e}");
+                                    store.lock().unwrap().set_error(&name, format!("icmp {name}: {e}"));
+                                    schedule_retry(slot, now);
+                                }
+                            },
+                            Some(ai) => match res {
+                                Ok(dest) => {
+                                    if let Some(t) = active.get_mut(ai) {
+                                        let old = t.recv.lock().unwrap().dest;
+                                        if old != Some(dest) {
+                                            let v6 = dest.is_ipv6();
+                                            let egress = t.spec.egress.clone();
+                                            match ensure_socket(&mut sockets, &states, &egress, v6) {
+                                                Ok(sock) => {
+                                                    t.sock = sock;
+                                                    t.v6 = v6;
+                                                    {
+                                                        let mut r = t.recv.lock().unwrap();
+                                                        r.dest = Some(dest);
+                                                        r.in_flight.clear();
+                                                        r.rtts.clear();
+                                                    }
+                                                    {
+                                                        let mut st = store.lock().unwrap();
+                                                        st.clear_error(&name);
+                                                        st.set_resolved(&name, dest);
+                                                    }
+                                                    dlog!("icmp {name}: refreshed ip {dest}");
+                                                }
+                                                Err(e) => {
+                                                    store.lock().unwrap().set_error(&name, format!("icmp {name}: {e}"));
+                                                }
+                                            }
+                                        } else {
+                                            store.lock().unwrap().clear_error(&name);
+                                        }
+                                        t.next_refresh = if needs_refresh(&t.spec) {
+                                            Some(now + DNS_REFRESH)
+                                        } else {
+                                            None
+                                        };
+                                    }
+                                }
+                                Err(e) => {
+                                    dlog!("icmp {name}: refresh: {e}");
+                                    store.lock().unwrap().set_error(&name, format!("icmp {name}: refresh: {e}"));
+                                    if let Some(t) = active.get_mut(ai) {
+                                        t.next_refresh = Some(now + RETRY_MAX);
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+
+        for slot_idx in 0..slots.len() {
+            if slots[slot_idx].resolving {
+                continue;
+            }
+            match slots[slot_idx].active {
+                None => {
+                    if now >= slots[slot_idx].next_attempt {
+                        let spec = slots[slot_idx].spec.clone();
+                        slots[slot_idx].resolving = true;
+                        spawn_resolve(slot_idx, spec, &ca, &rtx);
+                    }
+                }
+                Some(ai) => {
+                    if let Some(t) = active.get(ai) {
+                        if let Some(due) = t.next_refresh {
+                            if now >= due {
+                                let spec = slots[slot_idx].spec.clone();
+                                active[ai].next_refresh = None;
+                                slots[slot_idx].resolving = true;
+                                spawn_resolve(slot_idx, spec, &ca, &rtx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
         let mut pushed: Vec<(String, Sample)> = Vec::new();
-        for t in targets.iter_mut() {
+        for t in active.iter_mut() {
             let (in_flight, last_sent) = {
                 let r = t.recv.lock().unwrap();
                 (r.in_flight.len(), r.in_flight.back().map(|(_, at)| *at))
@@ -163,8 +265,9 @@ fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
                 st.push(&name, s);
             }
         }
-        for ti in 0..targets.len() {
-            let t = &targets[ti];
+        let now = Instant::now();
+        for ti in 0..active.len() {
+            let t = &active[ti];
             if t.sent_total >= t.spec.count || now < t.next_send {
                 continue;
             }
@@ -184,7 +287,7 @@ fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
             } else {
                 vec![8u8, 0, 0, 0]
             };
-            pkt.extend((ti as u16).to_be_bytes());
+            pkt.extend((t.slot as u16).to_be_bytes());
             pkt.extend(seq.to_be_bytes());
             pkt.extend(std::iter::repeat_n(0x5a, 32));
             if !t.v6 {
@@ -192,7 +295,7 @@ fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
                 pkt[2..4].copy_from_slice(&c.to_be_bytes());
             }
             let sa = SockAddr::from(SocketAddr::new(dest, 0));
-            let t = &mut targets[ti];
+            let t = &mut active[ti];
             let at = Instant::now();
             {
                 let mut r = t.recv.lock().unwrap();
@@ -207,7 +310,7 @@ fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
             }
             t.next_send = at + t.gap;
         }
-        let next = targets
+        let next = active
             .iter()
             .filter(|t| t.sent_total < t.spec.count)
             .map(|t| t.next_send)
@@ -225,7 +328,71 @@ fn scheduler(specs: Vec<TargetSpec>, store: StoreHandle, ca: Arc<Vec<u8>>) {
     }
 }
 
-fn recv_loop(sock: &Socket, states: Vec<Shared>, v6: bool) {
+fn schedule_retry(slot: &mut SlotState, now: Instant) {
+    slot.next_attempt = now + slot.retry;
+    slot.retry = (slot.retry * 2).min(RETRY_MAX);
+}
+
+fn needs_refresh(spec: &TargetSpec) -> bool {
+    spec.ip.is_none() && spec.address.parse::<IpAddr>().is_err()
+}
+
+fn resolve_slot(spec: &TargetSpec, ca: &Arc<Vec<u8>>) -> Result<IpAddr, String> {
+    if let Some(ip) = spec.ip {
+        return Ok(ip);
+    }
+    if let Some(doh) = &spec.doh {
+        return crate::doh::resolve_a(doh, &spec.address, &spec.egress, spec.timeout, ca)
+            .map_err(|e| format!("doh {doh}: {e}"));
+    }
+    resolve(&spec.address).ok_or_else(|| format!("cannot resolve {}", spec.address))
+}
+
+fn spawn_resolve(slot: usize, spec: TargetSpec, ca: &Arc<Vec<u8>>, tx: &mpsc::Sender<ResolveResult>) {
+    let ca = ca.clone();
+    let tx2 = tx.clone();
+    let tx_fail = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("icmp-resolve".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let res = resolve_slot(&spec, &ca);
+            let _ = tx2.send((slot, res));
+        });
+    if let Err(e) = spawned {
+        let _ = tx_fail.send((slot, Err(format!("spawn resolver: {e}"))));
+    }
+}
+
+fn ensure_socket(
+    sockets: &mut Vec<(Egress, bool, Arc<Socket>)>,
+    states: &Arc<Mutex<Vec<Option<Shared>>>>,
+    egress: &Egress,
+    v6: bool,
+) -> Result<usize, String> {
+    if let Some(i) = sockets.iter().position(|(e, v, _)| e == egress && *v == v6) {
+        return Ok(i);
+    }
+    let (domain, proto) = if v6 {
+        (Domain::IPV6, Protocol::ICMPV6)
+    } else {
+        (Domain::IPV4, Protocol::ICMPV4)
+    };
+    let s = Socket::new(domain, Type::RAW, Some(proto)).map_err(|e| format!("socket: {e}"))?;
+    egress::apply(&s, egress).map_err(|e| format!("egress: {e}"))?;
+    let sock = Arc::new(s);
+    let states = states.clone();
+    let sock2 = sock.clone();
+    std::thread::Builder::new()
+        .name("icmp-recv".into())
+        .stack_size(64 * 1024)
+        .spawn(move || recv_loop(&sock2, states, v6))
+        .map_err(|e| format!("recv thread: {e}"))?;
+    sockets.push((egress.clone(), v6, sock));
+    Ok(sockets.len() - 1)
+}
+
+fn recv_loop(sock: &Socket, states: Arc<Mutex<Vec<Option<Shared>>>>, v6: bool) {
     let mut buf = [MaybeUninit::<u8>::uninit(); 2048];
     loop {
         let (n, from) = match sock.recv_from(&mut buf) {
@@ -262,7 +429,15 @@ fn recv_loop(sock: &Socket, states: Vec<Shared>, v6: bool) {
         let id = u16::from_be_bytes([i[4], i[5]]);
         let seq = u16::from_be_bytes([i[6], i[7]]);
         dlog!("icmp recv from {:?} type={} id={} seq={}", src, i[0], id, seq);
-        let Some(r) = states.get(id as usize) else { continue };
+        let Some(r) = ({
+            let guard = states.lock().unwrap();
+            match guard.get(id as usize) {
+                Some(Some(r)) => Some(r.clone()),
+                _ => None,
+            }
+        }) else {
+            continue;
+        };
         let mut r = r.lock().unwrap();
         if r.dest != src {
             continue;

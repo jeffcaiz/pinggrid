@@ -7,6 +7,7 @@
     return n;
   };
   const pad2 = (n) => String(n).padStart(2, '0');
+  if (window.parent !== window) document.querySelectorAll('a.nav-link').forEach((a) => a.remove());
   const metaBase = document.querySelector('meta[name="pinggrid-api-base"]');
   const API_BASE = String(window.PINGGRID_API_BASE ?? (metaBase ? metaBase.content : '') ?? '').replace(/\/+$/, '');
 
@@ -71,6 +72,7 @@
       this.tip = tip;
       this.points = [];
       this.windowSec = 7200;
+      this.valueLabel = '中位';
       this.hover = null;
       canvas.addEventListener('mousemove', (e) => this.onMove(e));
       canvas.addEventListener('mouseleave', () => { this.hover = null; this.hideTip(); this.draw(); });
@@ -101,7 +103,7 @@
       if (!best) { this.hover = null; this.hideTip(); this.draw(); return; }
       this.hover = best;
       this.draw();
-      const lines = [timeFull(best[0]), '中位  ' + fmtUs(best[1]), '丢包  ' + fmtLoss(best[4])];
+      const lines = [timeFull(best[0]), this.valueLabel + '  ' + fmtUs(best[1]), '丢包  ' + fmtLoss(best[4])];
       if (best[2] > 0) lines.push('范围  ' + fmtUs(best[2]) + ' – ' + fmtUs(best[3]));
       this.tip.textContent = lines.join('\n');
       this.tip.classList.remove('hidden');
@@ -261,7 +263,9 @@
   };
 
   function stateOf(t) {
+    if (t.error) return { cls: 'stale', text: '探测异常' };
     if (!t.last) return { cls: 'idle', text: '等待' };
+    if (t.stale) return { cls: 'stale', text: '数据过期' };
     if (!t.recv) return { cls: 'down', text: '不通' };
     if (t.loss_pct > 0) return { cls: 'warn', text: '丢包 ' + fmtLoss(t.loss_pct) };
     return { cls: 'ok', text: '正常' };
@@ -342,20 +346,28 @@
     return card;
   }
 
-  function updateCard(card, t, series) {
+  function updateCard(card, t, series, seriesFailed) {
     card.data = t;
-    card.series = series || [];
+    const failed = seriesFailed || !Array.isArray(series);
+    if (!failed) {
+      card.series = series;
+      card.chart.valueLabel = bucket === 'raw' ? '中位' : '均值';
+      card.chart.setData(card.series, windowSec);
+    }
+    card.chartFailed = failed;
+    card.root.classList.toggle('chart-failed', failed);
     card.metaEl.textContent = [t.probe ? t.probe.toUpperCase() : '', t.address || ''].filter(Boolean).join(' · ');
     const st = stateOf(t);
     card.stateBadge.className = 'badge ' + st.cls;
     card.stateBadge.textContent = st.text;
+    card.stateBadge.title = t.error ? '探测异常：' + t.error : (t.stale ? '数据已过期' : '');
     card.alertBadge.classList.toggle('hidden', !t.alerting);
     if (t.alerting && t.alert_since) card.alertBadge.title = '自 ' + timeFull(t.alert_since) + ' 起告警';
     card.root.classList.toggle('alerting', !!t.alerting);
     fillStats(card.vals, t);
     card.sentEl.textContent = t.sent ? `本轮 ${t.recv}/${t.sent}` : '';
-    card.whenEl.textContent = t.last ? '更新于 ' + fmtAgo(t.last) : '等待首次探测';
-    card.chart.setData(card.series, windowSec);
+    const seen = t.last_complete || t.last;
+    card.whenEl.textContent = failed ? '图表更新失败 · 保留上次数据' : (seen ? '更新于 ' + fmtAgo(seen) : '等待首次探测');
   }
 
   function openModal(card) {
@@ -365,6 +377,7 @@
     modalSub.textContent = [t.group, t.probe ? t.probe.toUpperCase() : '', t.address || ''].filter(Boolean).join(' · ');
     fillStats(modalStats, t);
     modal.classList.remove('hidden');
+    modalChart.valueLabel = bucket === 'raw' ? '中位' : '均值';
     requestAnimationFrame(() => modalChart.setData(card.series, windowSec));
   }
   function closeModal() {
@@ -411,12 +424,13 @@
   }
 
   function renderSummary(targets) {
-    let ok = 0, warn = 0, down = 0, idle = 0, alerting = 0;
+    let ok = 0, warn = 0, down = 0, stale = 0, idle = 0, alerting = 0;
     for (const t of targets) {
       const st = stateOf(t);
       if (st.cls === 'ok') ok++;
       else if (st.cls === 'warn') warn++;
       else if (st.cls === 'down') down++;
+      else if (st.cls === 'stale') stale++;
       else idle++;
       if (t.alerting) alerting++;
     }
@@ -429,9 +443,10 @@
     if (ok) add('ok', '正常', ok);
     if (warn) add('warn', '丢包', warn);
     if (down) add('down', '不通', down);
+    if (stale) add('stale', '异常/过期', stale);
     if (idle) add('', '等待', idle);
     if (alerting) add('alert', '告警', alerting);
-    const sig = [ok, warn, down, idle, alerting].join(',');
+    const sig = [ok, warn, down, stale, idle, alerting].join(',');
     if (state.summarySig !== sig) {
       summaryEl.replaceChildren(...chips);
       state.summarySig = sig;
@@ -447,13 +462,25 @@
       const data = await api('/api/targets');
       if (my !== state.gen) return;
       renderSummary(data.targets);
-      const seriesList = await Promise.all(
-        data.targets.map((t) =>
-          api('/api/series?name=' + encodeURIComponent(t.name) + '&bucket=' + bucket)
-            .then((s) => s.points || [])
-            .catch(() => null)
-        )
-      );
+      const seriesByName = new Map();
+      const seriesFailed = new Set();
+      if (data.targets.length) {
+        const params = ['batch=1', 'bucket=' + encodeURIComponent(bucket)];
+        for (const t of data.targets) params.push('name=' + encodeURIComponent(t.name));
+        try {
+          const resp = await api('/api/series?' + params.join('&'));
+          if (my !== state.gen) return;
+          const series = resp && resp.series ? resp.series : {};
+          for (const t of data.targets) {
+            const item = series[t.name];
+            if (item && Array.isArray(item.points)) seriesByName.set(t.name, item.points);
+            else seriesFailed.add(t.name);
+          }
+        } catch (e) {
+          if (String(e.message) === '401') throw e;
+          for (const t of data.targets) seriesFailed.add(t.name);
+        }
+      }
       if (my !== state.gen) return;
 
       const byGroup = new Map();
@@ -495,12 +522,13 @@
           if (gs) gs.count.textContent = (byGroup.get(g) || []).length + ' 个目标';
         }
       }
-      data.targets.forEach((t, idx) => {
+      data.targets.forEach((t) => {
         const card = cardFor(t.name);
-        updateCard(card, t, seriesList[idx]);
+        updateCard(card, t, seriesByName.get(t.name), seriesFailed.has(t.name));
         if (state.modalName === t.name) {
           modalSub.textContent = [t.group, t.probe ? t.probe.toUpperCase() : '', t.address || ''].filter(Boolean).join(' · ');
           fillStats(modalStats, t);
+          modalChart.valueLabel = bucket === 'raw' ? '中位' : '均值';
           if (!modal.classList.contains('hidden')) modalChart.setData(card.series, windowSec);
         }
       });
@@ -514,8 +542,13 @@
       } else if (emptyEl) {
         emptyEl.remove();
       }
-      connDot.className = 'conn-dot ok';
-      updatedEl.textContent = '更新于 ' + clock();
+      if (seriesFailed.size) {
+        connDot.className = 'conn-dot warn';
+        updatedEl.textContent = '部分图表失败 · ' + clock();
+      } else {
+        connDot.className = 'conn-dot ok';
+        updatedEl.textContent = '更新于 ' + clock();
+      }
     } catch (e) {
       connDot.className = 'conn-dot err';
       if (String(e.message) !== '401') updatedEl.textContent = '更新失败 · ' + clock();

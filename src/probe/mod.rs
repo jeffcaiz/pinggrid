@@ -3,7 +3,6 @@ pub mod icmp;
 pub mod tcp;
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::config::TargetSpec;
 use crate::store::StoreHandle;
@@ -44,13 +43,4 @@ pub fn finish(rtts: &[u32]) -> (u16, u32, u32, u32) {
         if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2 }
     };
     (recv, min, max, median)
-}
-
-pub fn pause(interval: std::time::Duration, started: Instant) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-    let elapsed = started.elapsed();
-    Box::pin(async move {
-        if elapsed < interval {
-            tokio::time::sleep(interval - elapsed).await;
-        }
-    })
 }

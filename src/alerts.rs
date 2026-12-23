@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use crate::log::dlog;
 use crate::store::Sample;
 use crate::tls;
 
+#[derive(Clone)]
 struct Rule {
     name: String,
     group: String,
@@ -50,10 +51,32 @@ pub struct AlertStatus {
     pub since: u64,
 }
 
-pub struct AlertHandle {
-    pub tx: Sender<(String, Sample)>,
-    pub status: Arc<Mutex<HashMap<String, AlertStatus>>>,
+#[derive(Clone, Debug, Default)]
+pub struct DeliveryStats {
+    pub enabled: bool,
+    pub last_ok_at: u64,
+    pub last_error: Option<String>,
+    pub last_error_at: u64,
+    pub attempts: u64,
+    pub failures: u64,
 }
+
+pub type DeliveryHealth = Arc<Mutex<DeliveryStats>>;
+
+pub struct AlertHandle {
+    pub tx: SyncSender<(String, Sample)>,
+    pub status: Arc<Mutex<HashMap<String, AlertStatus>>>,
+    pub delivery: DeliveryHealth,
+}
+
+struct AlertEvent {
+    rule: Rule,
+    body: String,
+}
+
+const SAMPLE_QUEUE: usize = 1024;
+const DELIVERY_QUEUE_PER_TARGET: usize = 16;
+const MAX_ATTEMPTS: u32 = 3;
 
 pub fn start(specs: &[TargetSpec], cfg: &Config, ca: Arc<Vec<u8>>) -> Result<Option<AlertHandle>, String> {
     let mut rules: HashMap<String, Rule> = HashMap::new();
@@ -74,25 +97,36 @@ pub fn start(specs: &[TargetSpec], cfg: &Config, ca: Arc<Vec<u8>>) -> Result<Opt
     if rules.is_empty() {
         return Ok(None);
     }
-    let Some(webhook) = cfg.alert.webhook.as_deref() else {
-        eprintln!("pinggrid: alert thresholds set for {} target(s) but [alert] webhook is not set; alerts disabled", rules.len());
-        return Ok(None);
-    };
     let timeout = crate::config::parse_dur(cfg.alert.timeout.as_deref().unwrap_or("5s"))?;
-    let notifier = Notifier {
-        url: parse_url(webhook)?,
-        timeout,
-        egress: cfg.alert.egress.clone().unwrap_or_default(),
-        ca,
+    let notifier: Option<Arc<Notifier>> = match cfg.alert.webhook.as_deref() {
+        Some(webhook) => Some(Arc::new(Notifier {
+            url: parse_url(webhook)?,
+            timeout,
+            egress: cfg.alert.egress.clone().unwrap_or_default(),
+            ca,
+        })),
+        None => {
+            eprintln!(
+                "pinggrid: alert thresholds set for {} target(s) but [alert] webhook is not set; webhook delivery disabled",
+                rules.len()
+            );
+            None
+        }
     };
-    let (tx, rx) = mpsc::channel::<(String, Sample)>();
+    let (tx, rx) = mpsc::sync_channel::<(String, Sample)>(SAMPLE_QUEUE);
     let status: Arc<Mutex<HashMap<String, AlertStatus>>> = Arc::new(Mutex::new(HashMap::new()));
+    let delivery: DeliveryHealth = Arc::new(Mutex::new(DeliveryStats {
+        enabled: notifier.is_some(),
+        ..Default::default()
+    }));
     let status_thread = status.clone();
+    let delivery_thread = delivery.clone();
     std::thread::Builder::new()
         .name("alerts".into())
         .stack_size(128 * 1024)
         .spawn(move || {
             let mut states: HashMap<String, State> = HashMap::new();
+            let mut workers: HashMap<String, SyncSender<AlertEvent>> = HashMap::new();
             for (name, sample) in rx {
                 let Some(rule) = rules.get(&name) else { continue };
                 let st = states.entry(name).or_insert(State { bad: 0, good: 0, firing: false, fired_at: 0 });
@@ -127,7 +161,14 @@ pub fn start(specs: &[TargetSpec], cfg: &Config, ca: Arc<Vec<u8>>) -> Result<Opt
                                 reasons.push("median_ms");
                             }
                             let body = payload("firing", rule, &sample, loss, got, Some(reasons.join("+")), None);
-                            send(&notifier, rule, &body);
+                            if let Some(n) = &notifier {
+                                let worker = workers
+                                    .entry(rule.name.clone())
+                                    .or_insert_with(|| spawn_delivery_worker(n.clone(), delivery_thread.clone()));
+                                if worker.try_send(AlertEvent { rule: rule.clone(), body }).is_err() {
+                                    eprintln!("pinggrid: alert delivery queue full for {}", rule.name);
+                                }
+                            }
                         }
                     }
                 } else {
@@ -140,14 +181,21 @@ pub fn start(specs: &[TargetSpec], cfg: &Config, ca: Arc<Vec<u8>>) -> Result<Opt
                             status_thread.lock().unwrap().remove(&rule.name);
                             let dur = sample.ts.saturating_sub(st.fired_at);
                             let body = payload("resolved", rule, &sample, loss, got, None, Some(dur));
-                            send(&notifier, rule, &body);
+                            if let Some(n) = &notifier {
+                                let worker = workers
+                                    .entry(rule.name.clone())
+                                    .or_insert_with(|| spawn_delivery_worker(n.clone(), delivery_thread.clone()));
+                                if worker.try_send(AlertEvent { rule: rule.clone(), body }).is_err() {
+                                    eprintln!("pinggrid: alert delivery queue full for {}", rule.name);
+                                }
+                            }
                         }
                     }
                 }
             }
         })
         .expect("spawn alert thread");
-    Ok(Some(AlertHandle { tx, status }))
+    Ok(Some(AlertHandle { tx, status, delivery }))
 }
 
 fn payload(
@@ -162,6 +210,7 @@ fn payload(
     let round1 = |micros: u32| ((micros as f64 / 100.0).round()) / 10.0;
     let median_ms = if got > 0 { Some(round1(sample.median)) } else { None };
     let mut v = json!({
+        "id": format!("{}-{}-{}", rule.name, event, sample.ts),
         "event": event,
         "target": rule.name,
         "group": rule.group,
@@ -190,11 +239,68 @@ fn payload(
     v.to_string()
 }
 
-fn send(n: &Notifier, rule: &Rule, body: &str) {
-    match post(&n.url, body, &n.egress, n.timeout, &n.ca) {
-        Ok(()) => dlog!("alert webhook sent for {}", rule.name),
-        Err(e) => eprintln!("pinggrid: alert webhook for {} failed: {e}", rule.name),
+fn spawn_delivery_worker(notifier: Arc<Notifier>, delivery: DeliveryHealth) -> SyncSender<AlertEvent> {
+    let (tx, rx) = mpsc::sync_channel::<AlertEvent>(DELIVERY_QUEUE_PER_TARGET);
+    std::thread::Builder::new()
+        .name("alert-deliver".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            for ev in rx {
+                deliver(&notifier, &ev, &delivery);
+            }
+        })
+        .expect("spawn alert delivery thread");
+    tx
+}
+
+fn deliver(notifier: &Notifier, ev: &AlertEvent, delivery: &DeliveryHealth) {
+    let mut delay = Duration::from_millis(500);
+    for attempt in 1..=MAX_ATTEMPTS {
+        delivery.lock().unwrap().attempts += 1;
+        match post(&notifier.url, &ev.body, &notifier.egress, notifier.timeout, &notifier.ca) {
+            Ok(()) => {
+                {
+                    let mut d = delivery.lock().unwrap();
+                    d.last_ok_at = now_s();
+                    d.last_error = None;
+                }
+                if attempt > 1 {
+                    dlog!("alert webhook sent for {} after {} attempts", ev.rule.name, attempt);
+                } else {
+                    dlog!("alert webhook sent for {}", ev.rule.name);
+                }
+                return;
+            }
+            Err(e) => {
+                {
+                    let mut d = delivery.lock().unwrap();
+                    d.failures += 1;
+                    d.last_error = Some(e.clone());
+                    d.last_error_at = now_s();
+                }
+                if attempt == MAX_ATTEMPTS {
+                    eprintln!(
+                        "pinggrid: alert webhook for {} failed after {} attempts: {e}",
+                        ev.rule.name, attempt
+                    );
+                } else {
+                    eprintln!(
+                        "pinggrid: alert webhook for {} attempt {} failed: {e}; retrying",
+                        ev.rule.name, attempt
+                    );
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_secs(5));
+                }
+            }
+        }
     }
+}
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn post(u: &Url, body: &str, egress: &Egress, timeout: Duration, ca: &[u8]) -> Result<(), String> {

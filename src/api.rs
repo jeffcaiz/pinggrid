@@ -7,8 +7,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::alerts::AlertStatus;
-use crate::config::Config;
-use crate::store::StoreHandle;
+use crate::config::{parse_dur, Config};
+use crate::store::{Series, StoreHandle};
 
 pub struct App {
     pub cfg: Config,
@@ -65,7 +65,13 @@ async fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
         }
     }
     let (path, qs) = target.split_once('?').unwrap_or((target, ""));
-    let q = parse_query(qs);
+    let pairs = parse_query_pairs(qs);
+    let q: HashMap<String, String> = pairs.iter().cloned().collect();
+    let names: Vec<String> = pairs
+        .iter()
+        .filter(|(k, _)| k == "name")
+        .map(|(_, v)| v.clone())
+        .collect();
     let cors = if path.starts_with("/api/") { app.cfg.cors_origin.as_deref() } else { None };
     if method == "OPTIONS" {
         if cors.is_some() && path.starts_with("/api/") {
@@ -84,11 +90,18 @@ async fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
                 (200, "application/json", targets_json(&app).into_bytes())
             }
         }
+        "/api/status" => {
+            if !authorized(&app.cfg, auth.as_deref(), &q) {
+                (401, "text/plain", b"unauthorized".to_vec())
+            } else {
+                (200, "application/json", status_json(&app).into_bytes())
+            }
+        }
         "/api/series" => {
             if !authorized(&app.cfg, auth.as_deref(), &q) {
                 (401, "text/plain", b"unauthorized".to_vec())
             } else {
-                match series_json(&app, &q) {
+                match series_json(&app, &q, &names) {
                     Ok(j) => (200, "application/json", j.into_bytes()),
                     Err((code, msg)) => (code, "text/plain", msg.as_bytes().to_vec()),
                 }
@@ -181,16 +194,16 @@ fn authorized(cfg: &Config, auth: Option<&str>, query: &HashMap<String, String>)
     query.get("token").map(|t| token_eq(t, token)).unwrap_or(false)
 }
 
-fn parse_query(s: &str) -> HashMap<String, String> {
-    let mut m = HashMap::new();
+fn parse_query_pairs(s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
     for pair in s.split('&') {
         if pair.is_empty() {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        m.insert(decode(k), decode(v));
+        out.push((decode(k), decode(v)));
     }
-    m
+    out
 }
 
 fn decode(s: &str) -> String {
@@ -230,50 +243,115 @@ fn hex(c: u8) -> Option<u8> {
     }
 }
 
+struct TargetSnapshot {
+    name: String,
+    group: String,
+    last: u64,
+    loss: f32,
+    median: u32,
+    recv: u16,
+    sent: u16,
+    min: u32,
+    max: u32,
+    last_complete: u64,
+    error: Option<String>,
+    error_at: u64,
+}
+
 fn targets_json(app: &App) -> String {
-    let store = app.store.lock().unwrap();
-    let alerts = app.alerts.lock().unwrap();
-    let mut groups: Vec<String> = Vec::new();
-    let mut items = Vec::new();
-    for (name, group) in &store.order {
-        if !groups.contains(group) {
-            groups.push(group.clone());
-        }
-        let (last, loss, median, recv, sent, min, max) = store
-            .get(name)
-            .and_then(|s| s.raw.back())
-            .map(|b| {
-                (
-                    b.ts,
-                    100.0 * (1.0 - b.recv as f32 / b.sent.max(1) as f32),
-                    b.median,
-                    b.recv,
-                    b.sent,
-                    b.min,
-                    b.max,
-                )
-            })
-            .unwrap_or((0, 100.0, 0, 0, 0, 0, 0));
-        let (address, probe) = app
-            .cfg
-            .target
+    let snapshots: Vec<TargetSnapshot> = {
+        let store = app.store.lock().unwrap();
+        store
+            .order
             .iter()
-            .find(|t| t.name == *name)
+            .map(|(name, group)| {
+                let (last, loss, median, recv, sent, min, max) = store
+                    .get(name)
+                    .and_then(|s| s.raw.back())
+                    .map(|b| {
+                        (
+                            b.ts,
+                            100.0 * (1.0 - b.recv as f32 / b.sent.max(1) as f32),
+                            b.median,
+                            b.recv,
+                            b.sent,
+                            b.min,
+                            b.max,
+                        )
+                    })
+                    .unwrap_or((0, 100.0, 0, 0, 0, 0, 0));
+                let (error, error_at) = store
+                    .health(name)
+                    .and_then(|h| h.last_error.clone().map(|e| (Some(e), h.error_at)))
+                    .unwrap_or((None, 0));
+                TargetSnapshot {
+                    name: name.clone(),
+                    group: group.clone(),
+                    last,
+                    loss,
+                    median,
+                    recv,
+                    sent,
+                    min,
+                    max,
+                    last_complete: store.last_complete(name),
+                    error,
+                    error_at,
+                }
+            })
+            .collect()
+    };
+    let alerts = app.alerts.lock().unwrap();
+    let groups: Vec<String> = {
+        let mut g = Vec::new();
+        for s in &snapshots {
+            if !g.contains(&s.group) {
+                g.push(s.group.clone());
+            }
+        }
+        g
+    };
+    let now = now_s();
+    let mut items = Vec::new();
+    for s in snapshots {
+        let tcfg = app.cfg.target.iter().find(|t| t.name == s.name);
+        let (address, probe) = tcfg
             .map(|t| (t.address.clone(), format!("{:?}", t.probe).to_lowercase()))
             .unwrap_or_default();
-        let st = alerts.get(name).copied().unwrap_or_default();
+        let interval_s = tcfg
+            .and_then(|t| t.interval.as_deref())
+            .and_then(|v| parse_dur(v).ok())
+            .or_else(|| parse_dur(&app.cfg.probe.interval).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(20.0);
+        let timeout_s = tcfg
+            .and_then(|t| t.timeout.as_deref())
+            .and_then(|v| parse_dur(v).ok())
+            .or_else(|| parse_dur(&app.cfg.probe.timeout).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(2.0);
+        let activity = if s.last_complete > 0 { s.last_complete } else { s.last };
+        let stale = s.last > 0
+            && now > activity.saturating_add((interval_s * 2.0 + timeout_s + 5.0).ceil() as u64);
+        let st = alerts.get(&s.name).copied().unwrap_or_default();
         items.push(json!({
-            "name": name,
-            "group": group,
+            "name": s.name,
+            "group": s.group,
             "address": address,
             "probe": probe,
-            "last": last,
-            "loss_pct": loss,
-            "median_us": median,
-            "min_us": min,
-            "max_us": max,
-            "sent": sent,
-            "recv": recv,
+            "last": s.last,
+            "last_complete": s.last_complete,
+            "interval_s": interval_s,
+            "timeout_s": timeout_s,
+            "stale": stale,
+            "error": s.error,
+            "error_at": s.error_at,
+            "loss_pct": s.loss,
+            "median_us": s.median,
+            "min_us": s.min,
+            "max_us": s.max,
+            "sent": s.sent,
+            "recv": s.recv,
             "alerting": st.firing,
             "alert_since": if st.firing { st.since } else { 0 },
         }));
@@ -281,30 +359,283 @@ fn targets_json(app: &App) -> String {
     json!({"groups": groups, "targets": items}).to_string()
 }
 
-fn series_json(app: &App, q: &HashMap<String, String>) -> Result<String, (u16, &'static str)> {
-    let Some(name) = q.get("name") else {
+fn snapshot_points(s: &Series, bucket: &str) -> Result<Vec<(u64, u32, u32, u32, f32)>, (u16, &'static str)> {
+    let mut out = Vec::new();
+    if bucket == "raw" {
+        for b in &s.raw {
+            out.push((
+                b.ts,
+                b.median,
+                b.min,
+                b.max,
+                100.0 * (1.0 - b.recv as f32 / b.sent.max(1) as f32),
+            ));
+        }
+    } else {
+        let bs = s.buckets(bucket).ok_or((400, "bad bucket"))?;
+        for b in bs {
+            out.push((
+                b.ts,
+                b.median(),
+                if b.min > 0 { b.min } else { 0 },
+                b.max,
+                100.0 * b.loss(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn points_json(points: &[(u64, u32, u32, u32, f32)]) -> Vec<serde_json::Value> {
+    points
+        .iter()
+        .map(|&(ts, med, min, max, loss)| json!([ts, med, min, max, loss]))
+        .collect()
+}
+
+fn series_json(app: &App, q: &HashMap<String, String>, names: &[String]) -> Result<String, (u16, &'static str)> {
+    let bucket = q.get("bucket").map(String::as_str).unwrap_or("raw");
+    if !matches!(bucket, "raw" | "1m" | "5m" | "1h") {
+        return Err((400, "bad bucket"));
+    }
+    if q.get("batch").map(|v| v == "1").unwrap_or(false) {
+        let mut map = serde_json::Map::new();
+        for name in names {
+            let points = {
+                let store = app.store.lock().unwrap();
+                match store.get(name) {
+                    Some(s) => Some(snapshot_points(s, bucket)?),
+                    None => None,
+                }
+            };
+            map.insert(
+                name.clone(),
+                match points {
+                    Some(p) => json!({"points": points_json(&p)}),
+                    None => json!({"error": "unknown target"}),
+                },
+            );
+        }
+        return Ok(json!({"bucket": bucket, "series": map}).to_string());
+    }
+    let Some(name) = q.get("name").or_else(|| names.first()) else {
         return Err((400, "missing name"));
     };
-    let bucket = q.get("bucket").map(String::as_str).unwrap_or("raw");
-    let store = app.store.lock().unwrap();
-    let Some(s) = store.get(name) else {
-        return Err((404, "unknown target"));
-    };
-    let points: Vec<serde_json::Value> = if bucket == "raw" {
-        s.raw
-            .iter()
-            .map(|b| {
-                json!([b.ts, b.median, b.min, b.max, 100.0 * (1.0 - b.recv as f32 / b.sent.max(1) as f32)])
-            })
-            .collect()
-    } else {
-        match s.buckets(bucket) {
-            Some(bs) => bs
-                .iter()
-                .map(|b| json!([b.ts, b.median(), if b.min > 0 { b.min } else { 0 }, b.max, 100.0 * b.loss()]))
-                .collect(),
-            None => return Err((400, "bad bucket")),
+    let points = {
+        let store = app.store.lock().unwrap();
+        match store.get(name) {
+            Some(s) => snapshot_points(s, bucket)?,
+            None => return Err((404, "unknown target")),
         }
     };
-    Ok(json!({"name": name, "bucket": bucket, "points": points}).to_string())
+    Ok(json!({"name": name, "bucket": bucket, "points": points_json(&points)}).to_string())
+}
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+
+struct StatusTarget {
+    name: String,
+    group: String,
+    last: u64,
+    last_complete: u64,
+    loss: f32,
+    median: u32,
+    recv: u16,
+    sent: u16,
+    error: Option<String>,
+    error_at: u64,
+    resolved_ip: Option<String>,
+}
+
+fn status_json(app: &App) -> String {
+    let (snapshots, uptime_s, storage_stats, delivery_stats) = {
+        let store = app.store.lock().unwrap();
+        let snaps: Vec<StatusTarget> = store
+            .order
+            .iter()
+            .map(|(name, group)| {
+                let (last, loss, median, recv, sent) = store
+                    .get(name)
+                    .and_then(|s| s.raw.back())
+                    .map(|b| {
+                        (
+                            b.ts,
+                            100.0 * (1.0 - b.recv as f32 / b.sent.max(1) as f32),
+                            b.median,
+                            b.recv,
+                            b.sent,
+                        )
+                    })
+                    .unwrap_or((0, 100.0, 0, 0, 0));
+                let health = store.health(name);
+                StatusTarget {
+                    name: name.clone(),
+                    group: group.clone(),
+                    last,
+                    last_complete: store.last_complete(name),
+                    loss,
+                    median,
+                    recv,
+                    sent,
+                    error: health.and_then(|h| h.last_error.clone()),
+                    error_at: health.map(|h| h.error_at).unwrap_or(0),
+                    resolved_ip: health.and_then(|h| h.resolved_ip.map(|ip| ip.to_string())),
+                }
+            })
+            .collect();
+        (
+            snaps,
+            store.uptime_s(),
+            store.storage_stats(),
+            store.alert_delivery(),
+        )
+    };
+    let firing = app
+        .alerts
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|s| s.firing)
+        .count();
+    let now = now_s();
+    let (mut ok, mut warn, mut down, mut stale_n, mut err_n, mut idle) = (0, 0, 0, 0, 0, 0);
+    let mut items = Vec::new();
+    for s in snapshots {
+        let tcfg = app.cfg.target.iter().find(|t| t.name == s.name);
+        let (address, probe) = tcfg
+            .map(|t| (t.address.clone(), format!("{:?}", t.probe).to_lowercase()))
+            .unwrap_or_default();
+        let interval_s = tcfg
+            .and_then(|t| t.interval.as_deref())
+            .and_then(|v| parse_dur(v).ok())
+            .or_else(|| parse_dur(&app.cfg.probe.interval).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(20.0);
+        let timeout_s = tcfg
+            .and_then(|t| t.timeout.as_deref())
+            .and_then(|v| parse_dur(v).ok())
+            .or_else(|| parse_dur(&app.cfg.probe.timeout).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(2.0);
+        let activity = if s.last_complete > 0 { s.last_complete } else { s.last };
+        let stale = s.last > 0
+            && now > activity.saturating_add((interval_s * 2.0 + timeout_s + 5.0).ceil() as u64);
+        let state = if s.error.is_some() {
+            err_n += 1;
+            "error"
+        } else if s.last == 0 {
+            idle += 1;
+            "idle"
+        } else if stale {
+            stale_n += 1;
+            "stale"
+        } else if s.recv == 0 {
+            down += 1;
+            "down"
+        } else if s.loss > 0.0 {
+            warn += 1;
+            "warn"
+        } else {
+            ok += 1;
+            "ok"
+        };
+        let eg = tcfg.and_then(|t| t.egress.as_ref());
+        let st = app.alerts.lock().unwrap().get(&s.name).copied().unwrap_or_default();
+        items.push(json!({
+            "name": s.name,
+            "group": s.group,
+            "probe": probe,
+            "address": address,
+            "resolved_ip": s.resolved_ip,
+            "egress": {
+                "device": eg.and_then(|e| e.device.clone()),
+                "mark": eg.and_then(|e| e.mark),
+                "dscp": eg.and_then(|e| e.dscp),
+                "tos": eg.and_then(|e| e.tos),
+                "source": eg.and_then(|e| e.source.clone()),
+            },
+            "last": s.last,
+            "last_complete": s.last_complete,
+            "interval_s": interval_s,
+            "timeout_s": timeout_s,
+            "stale": stale,
+            "error": s.error,
+            "error_at": s.error_at,
+            "sent": s.sent,
+            "recv": s.recv,
+            "loss_pct": s.loss,
+            "median_us": s.median,
+            "alerting": st.firing,
+            "alert_since": if st.firing { st.since } else { 0 },
+            "state": state,
+        }));
+    }
+    let (flush_interval_s, fsync) = app
+        .cfg
+        .storage
+        .parsed()
+        .map(|p| (p.0.as_secs_f64(), p.1))
+        .unwrap_or((60.0, true));
+    let storage_json = match storage_stats {
+        Some(s) => json!({
+            "enabled": app.cfg.storage.dir.is_some(),
+            "dir": app.cfg.storage.dir,
+            "flush_interval_s": flush_interval_s,
+            "fsync": fsync,
+            "last_flush_at": s.last_flush_at,
+            "last_flush_ok": s.last_flush_ok,
+            "last_flush_error": s.last_flush_error,
+            "pending_bytes": s.pending_bytes,
+            "deferred_bytes": s.deferred_bytes,
+            "last_sweep_at": s.last_sweep_at,
+        }),
+        None => json!({
+            "enabled": false,
+            "dir": app.cfg.storage.dir,
+            "flush_interval_s": flush_interval_s,
+            "fsync": fsync,
+            "last_flush_at": 0,
+            "last_flush_ok": false,
+            "last_flush_error": null,
+            "pending_bytes": 0,
+            "deferred_bytes": 0,
+            "last_sweep_at": 0,
+        }),
+    };
+    let d = delivery_stats;
+    let alerts_json = json!({
+        "webhook_configured": app.cfg.alert.webhook.is_some(),
+        "firing": firing,
+        "enabled": d.as_ref().map(|d| d.enabled).unwrap_or(false),
+        "last_ok_at": d.as_ref().map(|d| d.last_ok_at).unwrap_or(0),
+        "last_error": d.as_ref().and_then(|d| d.last_error.clone()),
+        "last_error_at": d.as_ref().map(|d| d.last_error_at).unwrap_or(0),
+        "attempts": d.as_ref().map(|d| d.attempts).unwrap_or(0),
+        "failures": d.as_ref().map(|d| d.failures).unwrap_or(0),
+    });
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "now": now,
+        "uptime_s": uptime_s,
+        "targets": {
+            "total": items.len(),
+            "ok": ok,
+            "warn": warn,
+            "down": down,
+            "stale": stale_n,
+            "error": err_n,
+            "idle": idle,
+            "alerting": firing,
+            "items": items,
+        },
+        "storage": storage_json,
+        "alerts": alerts_json,
+    })
+    .to_string()
 }

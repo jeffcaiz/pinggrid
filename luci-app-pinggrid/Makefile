@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-pinggrid
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 PKG_LICENSE:=MIT
 
 include $(INCLUDE_DIR)/package.mk
@@ -32,6 +32,7 @@ endef
 define Package/luci-app-pinggrid/install
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/pinggrid
 	$(INSTALL_DATA) $(CURDIR)/htdocs/luci-static/resources/view/pinggrid/dashboard.js $(1)/www/luci-static/resources/view/pinggrid/dashboard.js
+	$(INSTALL_DATA) $(CURDIR)/htdocs/luci-static/resources/view/pinggrid/status.js $(1)/www/luci-static/resources/view/pinggrid/status.js
 	$(INSTALL_DATA) $(CURDIR)/htdocs/luci-static/resources/view/pinggrid/targets.js $(1)/www/luci-static/resources/view/pinggrid/targets.js
 	$(INSTALL_DATA) $(CURDIR)/htdocs/luci-static/resources/view/pinggrid/alerts.js $(1)/www/luci-static/resources/view/pinggrid/alerts.js
 	$(INSTALL_DATA) $(CURDIR)/htdocs/luci-static/resources/view/pinggrid/settings.js $(1)/www/luci-static/resources/view/pinggrid/settings.js

@@ -30,7 +30,7 @@ mkdir -p "$STAGE/pinggrid-$VERSION-linux-x86_64"
 cp "$BIN" "$STAGE/pinggrid-$VERSION-linux-x86_64/pinggrid"
 cp config.example.toml LICENSE README.md "$STAGE/pinggrid-$VERSION-linux-x86_64/"
 mkdir -p "$STAGE/pinggrid-ui"
-cp ui/index.html ui/app.js ui/style.css ui/config.js ui/nginx.conf.example "$STAGE/pinggrid-ui/"
+cp ui/index.html ui/app.js ui/status.html ui/status.js ui/style.css ui/config.js ui/nginx.conf.example "$STAGE/pinggrid-ui/"
 mkdir -p dist
 tar -czf "dist/pinggrid-$VERSION-linux-x86_64.tar.gz" -C "$STAGE" "pinggrid-$VERSION-linux-x86_64"
 tar -czf "dist/pinggrid-ui-$VERSION.tar.gz" -C "$STAGE" pinggrid-ui

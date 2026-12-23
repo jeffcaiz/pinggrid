@@ -4,14 +4,14 @@ Embedded-first latency monitor (SmokePing-like): ICMP / TCP / HTTP(S) probes wit
 
 ## Features
 
-- **Probes**: ICMP (ICMPv4 and ICMPv6 raw sockets, single scheduler with >=20 ms spacing between any two packets), TCP connect, HTTP/HTTPS time-to-first-byte. IPv6 works for all three (URL literals like `https://[2001:db8::1]/` and `ip = "2001:db8::1"` are supported).
+- **Probes**: ICMP (ICMPv4 and ICMPv6 raw sockets, single scheduler with >=20 ms spacing between any two packets), TCP connect, HTTP/HTTPS time-to-first-byte. HTTP options include `method` (GET/HEAD), `expect_status` (codes/ranges), `follow_redirects` (up to 3 hops), `user_agent` and custom `[target.headers]`. IPv6 works for all three (URL literals like `https://[2001:db8::1]/` and `ip = "2001:db8::1"` are supported).
 - **HTTPS**: uses the system mbedTLS through a small C shim (`src/tls_shim.c`) and the system CA bundle, so TLS only costs a few KB of binary. Per-target `insecure` skips certificate verification for probing only (webhooks always verify).
 - **Egress per target**: bind device, fwmark, DSCP/TOS, source IP.
 - **Resolution**: system DNS by default; optional `ip = "x.x.x.x"` pinning (hostname kept for SNI/Host/cert) or `doh = "https://<ip>/dns-query"` over the target's own egress.
-- **Storage**: memory-first with raw samples + 1m/5m/1h rollups; optional append-only persistence (`dir`), batched flush with one fsync, configurable retention.
-- **Alerts**: per-target loss/latency thresholds with global defaults, `for_cycles` / `recover_cycles`, JSON `firing` / `resolved` webhook over HTTP(S).
+- **Storage**: memory-first with raw samples + 1m/5m/1h rollups; optional append-only persistence (`dir`), batched flush with one fsync, configurable retention. Raw points are per-cycle medians; 1m/5m/1h points are the arithmetic mean of valid per-cycle medians in each bucket (loss is weighted by packets sent). History is keyed by target `name`: changing address/IP/DoH/egress keeps the same series, renaming starts a new one. v0.1.0 legacy fingerprint directories are migrated when unambiguous; legacy mixed `r1h` files are quarantined as `r1h.legacy` and the 1h chart is rebuilt from retained raw samples.
+- **Alerts**: per-target loss/latency thresholds with global defaults, `for_cycles` / `recover_cycles`, JSON `firing` / `resolved` webhook over HTTP(S). State evaluation is independent of delivery: webhook events carry stable IDs and retry with backoff; a slow webhook for one target does not block others.
 - **Web API / UI**: hand-written minimal GET-only HTTP API, bearer token optional. UI is a separate static module (`pinggrid-ui`); LuCI wrapper (`luci-app-pinggrid`) reuses LuCI login with a sandboxed iframe and a proxy to the loopback daemon.
-- **OpenWrt config**: UCI (`/etc/config/pinggrid`) is canonical; init generates `/etc/pinggrid/config.toml` via `genconfig.uc`. LuCI pages: Dashboard, Targets, Alerts, Settings.
+- **OpenWrt config**: UCI (`/etc/config/pinggrid`) is canonical; init generates `/etc/pinggrid/config.toml` via `genconfig.uc`. LuCI pages: Dashboard, Status, Targets, Alerts, Settings. The standalone UI also has a separate `status.html` page for service, probe, storage and alert-delivery diagnostics.
 
 ## Architecture
 
@@ -39,7 +39,7 @@ The daemon has no embedded HTML; hosts that do not need a UI can install only th
 Prebuilt generic-server artifacts (x86_64 Linux, glibc) are attached to GitHub Releases:
 
 - `pinggrid-<version>-linux-x86_64.tar.gz`: daemon binary, `config.example.toml`, README, LICENSE. The binary links glibc dynamically and bundles mbedTLS statically (no runtime mbedTLS dependency), and is built with the `server` Cargo profile: standard release settings (opt-level 3, no LTO, unwinding panics, symbols retained for backtraces, debug info stripped), no UPX/sstrip.
-- `pinggrid-ui-<version>.tar.gz`: bare static UI (`index.html`, `app.js`, `style.css`, `config.js`, `nginx.conf.example`), usable with any static web server.
+- `pinggrid-ui-<version>.tar.gz`: bare static UI (`index.html`, `app.js`, `status.html`, `status.js`, `style.css`, `config.js`, `nginx.conf.example`), usable with any static web server; `status.html` is the independent service/probe/storage/notification diagnostics page.
 
 The UI talks to the API at relative `/api/...` by default. Two ways to point it at the daemon:
 
@@ -117,7 +117,7 @@ apk add --allow-untrusted pinggrid-*.apk pinggrid-ui-*.apk luci-app-pinggrid-*.a
 /etc/init.d/pinggrid start
 ```
 
-The service reads `/etc/config/pinggrid`. Configure targets and options from **Services → PingGrid** in LuCI (Dashboard / Targets / Alerts / Settings), or edit UCI directly; Save & Apply regenerates `/etc/pinggrid/config.toml` and restarts the service. The standalone API/UI listens on `127.0.0.1:8099` by default.
+The service reads `/etc/config/pinggrid`. Configure targets and options from **Services → PingGrid** in LuCI (Dashboard / Targets / Alerts / Settings), or edit UCI directly; Save & Apply regenerates `/etc/pinggrid/config.toml` and restarts the service. The standalone API/UI listens on `127.0.0.1:8099` by default on OpenWrt, while the generic Linux `config.example.toml` uses `127.0.0.1:8080`.
 
 ## GitHub Actions
 

@@ -135,6 +135,14 @@ c.foreach(CONF, 'target', (s) => {
 		push(tl, 'insecure = true');
 	opt(tl, 'ip', c.get(CONF, sid, 'ip'));
 	opt(tl, 'doh', c.get(CONF, sid, 'doh'));
+	if (probe == 'http') {
+		opt(tl, 'method', c.get(CONF, sid, 'method'));
+		opt(tl, 'expect_status', c.get(CONF, sid, 'expect_status'));
+		let fr = c.get(CONF, sid, 'follow_redirects');
+		if (fr != null && fr !== '' && flag(fr, false))
+			push(tl, 'follow_redirects = true');
+		opt(tl, 'user_agent', c.get(CONF, sid, 'user_agent'));
+	}
 
 	if (length(out))
 		push(out, '');
@@ -147,6 +155,34 @@ c.foreach(CONF, 'target', (s) => {
 		push(out, '[target.egress]');
 		for (let i = 0; i < length(eg); i++)
 			push(out, eg[i]);
+	}
+
+	if (probe == 'http') {
+		let hs = c.get(CONF, sid, 'header');
+		let hlines = [];
+		if (type(hs) == 'array')
+			hlines = hs;
+		else if (hs != null && hs !== '')
+			hlines = split(hs, '\n');
+		let hb = [];
+		for (let i = 0; i < length(hlines); i++) {
+			let line = trim('' + hlines[i]);
+			if (!length(line))
+				continue;
+			let pos = index(line, ':');
+			if (pos <= 0)
+				die(sprintf('target %s: invalid HTTP header %s', name, line));
+			let k = trim(substr(line, 0, pos));
+			let v = trim(substr(line, pos + 1));
+			if (!length(k))
+				die(sprintf('target %s: invalid HTTP header %s', name, line));
+			push(hb, q(k) + ' = ' + q(v));
+		}
+		if (length(hb)) {
+			push(out, '[target.headers]');
+			for (let i = 0; i < length(hb); i++)
+				push(out, hb[i]);
+		}
 	}
 
 	let ab = [];
