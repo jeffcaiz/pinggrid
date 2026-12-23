@@ -229,6 +229,8 @@
     inFlight: false,
     gen: 0,
     modalName: null,
+    layoutSig: '',
+    summarySig: '',
   };
   const groupEl = $('#groups');
   const summaryEl = $('#summary');
@@ -429,7 +431,11 @@
     if (down) add('down', '不通', down);
     if (idle) add('', '等待', idle);
     if (alerting) add('alert', '告警', alerting);
-    summaryEl.replaceChildren(...chips);
+    const sig = [ok, warn, down, idle, alerting].join(',');
+    if (state.summarySig !== sig) {
+      summaryEl.replaceChildren(...chips);
+      state.summarySig = sig;
+    }
   }
 
   // ---- refresh ----
@@ -450,38 +456,54 @@
       );
       if (my !== state.gen) return;
 
-      const aliveGroups = new Set();
-      const aliveCards = new Set();
       const byGroup = new Map();
       for (const t of data.targets) {
         if (!byGroup.has(t.group)) byGroup.set(t.group, []);
         byGroup.get(t.group).push(t);
       }
-      for (const g of data.groups) {
-        const list = byGroup.get(g) || [];
-        const gs = groupSection(g);
-        aliveGroups.add(g);
-        gs.count.textContent = list.length + ' 个目标';
-        groupEl.appendChild(gs.sec);
-        for (const t of list) {
-          const card = cardFor(t.name);
-          aliveCards.add(t.name);
-          gs.grid.appendChild(card.root);
-          const idx = data.targets.indexOf(t);
-          updateCard(card, t, seriesList[idx]);
-          if (state.modalName === t.name) {
-            modalSub.textContent = [t.group, t.probe ? t.probe.toUpperCase() : '', t.address || ''].filter(Boolean).join(' · ');
-            fillStats(modalStats, t);
-            if (!modal.classList.contains('hidden')) modalChart.setData(card.series, windowSec);
+      // Only touch the DOM structure when groups/targets/order actually change;
+      // re-appending identical nodes every refresh makes scroll anchoring jump.
+      const layoutSig = JSON.stringify([
+        data.groups,
+        data.targets.map((t) => [t.name, t.group]),
+      ]);
+      if (state.layoutSig !== layoutSig) {
+        const aliveGroups = new Set();
+        const aliveCards = new Set();
+        for (const g of data.groups) {
+          const list = byGroup.get(g) || [];
+          const gs = groupSection(g);
+          aliveGroups.add(g);
+          gs.count.textContent = list.length + ' 个目标';
+          groupEl.appendChild(gs.sec);
+          for (const t of list) {
+            const card = cardFor(t.name);
+            aliveCards.add(t.name);
+            gs.grid.appendChild(card.root);
           }
         }
+        for (const [name, card] of state.cards) {
+          if (!aliveCards.has(name)) { card.root.remove(); state.cards.delete(name); }
+        }
+        for (const [name, gs] of state.groups) {
+          if (!aliveGroups.has(name)) { gs.sec.remove(); state.groups.delete(name); }
+        }
+        state.layoutSig = layoutSig;
+      } else {
+        for (const g of data.groups) {
+          const gs = state.groups.get(g);
+          if (gs) gs.count.textContent = (byGroup.get(g) || []).length + ' 个目标';
+        }
       }
-      for (const [name, card] of state.cards) {
-        if (!aliveCards.has(name)) { card.root.remove(); state.cards.delete(name); }
-      }
-      for (const [name, gs] of state.groups) {
-        if (!aliveGroups.has(name)) { gs.sec.remove(); state.groups.delete(name); }
-      }
+      data.targets.forEach((t, idx) => {
+        const card = cardFor(t.name);
+        updateCard(card, t, seriesList[idx]);
+        if (state.modalName === t.name) {
+          modalSub.textContent = [t.group, t.probe ? t.probe.toUpperCase() : '', t.address || ''].filter(Boolean).join(' · ');
+          fillStats(modalStats, t);
+          if (!modal.classList.contains('hidden')) modalChart.setData(card.series, windowSec);
+        }
+      });
       connDot.className = 'conn-dot ok';
       updatedEl.textContent = '更新于 ' + clock();
     } catch (e) {
