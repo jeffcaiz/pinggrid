@@ -6,14 +6,20 @@
         "session": [
           "access"
         ]
-      }
+      },
+      "uci": [
+        "pinggrid"
+      ]
     },
     "write": {
       "ubus": {
         "session": [
           "access"
         ]
-      }
+      },
+      "uci": [
+        "pinggrid"
+      ]
     }
   }
 }

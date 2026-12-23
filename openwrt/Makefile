@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=pinggrid
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=MIT
 
 # The binary is already stripped and UPX-packed (no section headers).
@@ -15,7 +15,7 @@ define Package/pinggrid
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Embedded-first latency monitor with smoke charts
-  DEPENDS:=+libmbedtls21 +ca-bundle +libgcc1
+  DEPENDS:=+libmbedtls21 +ca-bundle +libgcc1 +ucode +ucode-mod-uci
 endef
 
 define Package/pinggrid/description
@@ -24,7 +24,7 @@ define Package/pinggrid/description
 endef
 
 define Package/pinggrid/conffiles
-/etc/pinggrid/config.toml
+/etc/config/pinggrid
 endef
 
 define Package/pinggrid-ui
@@ -52,8 +52,10 @@ define Package/pinggrid/install
 	$(INSTALL_BIN) $(CURDIR)/pinggrid $(1)/usr/bin/pinggrid
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) $(CURDIR)/files/pinggrid.init $(1)/etc/init.d/pinggrid
-	$(INSTALL_DIR) $(1)/etc/pinggrid
-	$(INSTALL_CONF) $(CURDIR)/files/pinggrid.toml $(1)/etc/pinggrid/config.toml
+	$(INSTALL_DIR) $(1)/etc/config
+	$(INSTALL_CONF) $(CURDIR)/files/pinggrid.config $(1)/etc/config/pinggrid
+	$(INSTALL_DIR) $(1)/usr/share/pinggrid
+	$(INSTALL_DATA) $(CURDIR)/files/genconfig.uc $(1)/usr/share/pinggrid/genconfig.uc
 endef
 
 define Package/pinggrid-ui/install
