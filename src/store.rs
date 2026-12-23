@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -155,6 +156,7 @@ pub struct Store {
     series: HashMap<String, Series>,
     pub order: Vec<(String, String)>,
     storage: Option<Arc<Mutex<Storage>>>,
+    alert_tx: Option<Sender<(String, Sample)>>,
 }
 
 pub type StoreHandle = Arc<Mutex<Store>>;
@@ -164,6 +166,7 @@ impl Store {
         specs: &[TargetSpec],
         storage: Option<Arc<Mutex<Storage>>>,
         loaded: HashMap<String, Loaded>,
+        alert_tx: Option<Sender<(String, Sample)>>,
     ) -> StoreHandle {
         let mut series = HashMap::new();
         let mut order = Vec::new();
@@ -175,7 +178,7 @@ impl Store {
             series.insert(s.name.clone(), sr);
             order.push((s.name.clone(), s.group.clone()));
         }
-        Arc::new(Mutex::new(Store { series, order, storage }))
+        Arc::new(Mutex::new(Store { series, order, storage, alert_tx }))
     }
 
     pub fn push(&mut self, name: &str, s: Sample) {
@@ -187,6 +190,9 @@ impl Store {
             for (kind, b) in closed {
                 st.bucket(name, kind, &b);
             }
+        }
+        if let Some(tx) = &self.alert_tx {
+            let _ = tx.send((name.to_string(), s));
         }
     }
 

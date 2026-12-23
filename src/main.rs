@@ -1,3 +1,4 @@
+mod alerts;
 mod api;
 mod config;
 mod doh;
@@ -69,7 +70,11 @@ fn main() {
         }
     };
     let ca = Arc::new(ca);
-    let shared = store::Store::new(&specs, persist, loaded);
+    let alert_tx = alerts::start(&specs, &cfg, ca.clone()).unwrap_or_else(|e| {
+        eprintln!("pinggrid: {e}");
+        std::process::exit(2);
+    });
+    let shared = store::Store::new(&specs, persist, loaded, alert_tx);
     let app = Arc::new(api::App { cfg: cfg.clone(), store: shared.clone() });
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

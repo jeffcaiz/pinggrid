@@ -1,0 +1,270 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+
+use crate::config::{AlertRule, Config, Egress, ProbeKind, TargetSpec};
+use crate::egress;
+use crate::log::dlog;
+use crate::store::Sample;
+use crate::tls;
+
+struct Rule {
+    name: String,
+    group: String,
+    address: String,
+    probe: ProbeKind,
+    alert: AlertRule,
+}
+
+struct State {
+    bad: u32,
+    good: u32,
+    firing: bool,
+    fired_at: u64,
+}
+
+struct Notifier {
+    url: Url,
+    timeout: Duration,
+    egress: Egress,
+    ca: Arc<Vec<u8>>,
+}
+
+struct Url {
+    tls: bool,
+    host: String,
+    host_header: String,
+    port: u16,
+    path: String,
+}
+
+pub fn start(specs: &[TargetSpec], cfg: &Config, ca: Arc<Vec<u8>>) -> Result<Option<Sender<(String, Sample)>>, String> {
+    let mut rules: HashMap<String, Rule> = HashMap::new();
+    for s in specs {
+        if let Some(alert) = &s.alert {
+            rules.insert(
+                s.name.clone(),
+                Rule {
+                    name: s.name.clone(),
+                    group: s.group.clone(),
+                    address: s.address.clone(),
+                    probe: s.probe,
+                    alert: alert.clone(),
+                },
+            );
+        }
+    }
+    if rules.is_empty() {
+        return Ok(None);
+    }
+    let Some(webhook) = cfg.alert.webhook.as_deref() else {
+        eprintln!("pinggrid: alert thresholds set for {} target(s) but [alert] webhook is not set; alerts disabled", rules.len());
+        return Ok(None);
+    };
+    let timeout = crate::config::parse_dur(cfg.alert.timeout.as_deref().unwrap_or("5s"))?;
+    let notifier = Notifier {
+        url: parse_url(webhook)?,
+        timeout,
+        egress: cfg.alert.egress.clone().unwrap_or_default(),
+        ca,
+    };
+    let (tx, rx) = mpsc::channel::<(String, Sample)>();
+    std::thread::Builder::new()
+        .name("alerts".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut states: HashMap<String, State> = HashMap::new();
+            for (name, sample) in rx {
+                let Some(rule) = rules.get(&name) else { continue };
+                let st = states.entry(name).or_insert(State { bad: 0, good: 0, firing: false, fired_at: 0 });
+                let sent = sample.sent.max(1);
+                let got = sample.recv.min(sample.sent);
+                let loss = 100.0 * (sent - got) as f64 / sent as f64;
+                let median_ms = sample.median as f64 / 1000.0;
+                // A median rule alone cannot judge a cycle with no replies at all.
+                if rule.alert.median_ms.is_some() && rule.alert.loss_pct.is_none() && got == 0 {
+                    continue;
+                }
+                let loss_hit = rule.alert.loss_pct.map(|t| loss >= t as f64).unwrap_or(false);
+                let med_hit = rule.alert.median_ms.map(|t| got > 0 && median_ms >= t as f64).unwrap_or(false);
+                let bad = loss_hit || med_hit;
+                if bad {
+                    st.good = 0;
+                    if !st.firing {
+                        st.bad += 1;
+                        if st.bad >= rule.alert.for_cycles {
+                            st.firing = true;
+                            st.bad = 0;
+                            st.fired_at = sample.ts;
+                            let mut reasons = Vec::new();
+                            if loss_hit {
+                                reasons.push("loss_pct");
+                            }
+                            if med_hit {
+                                reasons.push("median_ms");
+                            }
+                            let body = payload("firing", rule, &sample, loss, got, Some(reasons.join("+")), None);
+                            send(&notifier, rule, &body);
+                        }
+                    }
+                } else {
+                    st.bad = 0;
+                    if st.firing {
+                        st.good += 1;
+                        if st.good >= rule.alert.recover_cycles {
+                            st.firing = false;
+                            st.good = 0;
+                            let dur = sample.ts.saturating_sub(st.fired_at);
+                            let body = payload("resolved", rule, &sample, loss, got, None, Some(dur));
+                            send(&notifier, rule, &body);
+                        }
+                    }
+                }
+            }
+        })
+        .expect("spawn alert thread");
+    Ok(Some(tx))
+}
+
+fn payload(
+    event: &str,
+    rule: &Rule,
+    sample: &Sample,
+    loss: f64,
+    got: u16,
+    reason: Option<String>,
+    duration_s: Option<u64>,
+) -> String {
+    let round1 = |micros: u32| ((micros as f64 / 100.0).round()) / 10.0;
+    let median_ms = if got > 0 { Some(round1(sample.median)) } else { None };
+    let mut v = json!({
+        "event": event,
+        "target": rule.name,
+        "group": rule.group,
+        "address": rule.address,
+        "probe": format!("{:?}", rule.probe).to_lowercase(),
+        "time": sample.ts,
+        "sent": sample.sent,
+        "recv": sample.recv,
+        "loss_pct": (loss * 100.0).round() / 100.0,
+        "median_ms": median_ms,
+        "min_ms": if got > 0 { Some(round1(sample.min)) } else { None },
+        "max_ms": if got > 0 { Some(round1(sample.max)) } else { None },
+        "thresholds": {
+            "loss_pct": rule.alert.loss_pct,
+            "median_ms": rule.alert.median_ms,
+            "for_cycles": rule.alert.for_cycles,
+            "recover_cycles": rule.alert.recover_cycles,
+        },
+    });
+    if let Some(r) = reason {
+        v["reason"] = json!(r);
+    }
+    if let Some(d) = duration_s {
+        v["duration_s"] = json!(d);
+    }
+    v.to_string()
+}
+
+fn send(n: &Notifier, rule: &Rule, body: &str) {
+    match post(&n.url, body, &n.egress, n.timeout, &n.ca) {
+        Ok(()) => dlog!("alert webhook sent for {}", rule.name),
+        Err(e) => eprintln!("pinggrid: alert webhook for {} failed: {e}", rule.name),
+    }
+}
+
+fn post(u: &Url, body: &str, egress: &Egress, timeout: Duration, ca: &[u8]) -> Result<(), String> {
+    let dest = resolve_url_dest(u)?;
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: pinggrid\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        u.path,
+        u.host_header,
+        body.len(),
+        body
+    );
+    if u.tls {
+        let s = tls::connect(dest, &u.host, egress, timeout, ca, false)?;
+        s.write_all(req.as_bytes()).map_err(|e| format!("write: {e}"))?;
+        read_status(|buf| s.read(buf))
+    } else {
+        let domain = if dest.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
+        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).map_err(|e| format!("socket {e}"))?;
+        egress::apply(&sock, egress).map_err(|e| format!("egress {e}"))?;
+        sock.connect_timeout(&SockAddr::from(dest), timeout)
+            .map_err(|e| format!("connect {dest}: {e}"))?;
+        sock.set_read_timeout(Some(timeout)).map_err(|e| format!("set_read_timeout {e}"))?;
+        sock.set_write_timeout(Some(timeout)).map_err(|e| format!("set_write_timeout {e}"))?;
+        let mut tcp = TcpStream::from(sock);
+        tcp.write_all(req.as_bytes()).map_err(|e| format!("write: {e}"))?;
+        read_status(|buf| tcp.read(buf))
+    }
+}
+
+fn read_status(mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>) -> Result<(), String> {
+    let mut buf = [0u8; 512];
+    let mut n = 0;
+    while n < 12 {
+        let r = read(&mut buf[n..]).map_err(|e| format!("read: {e}"))?;
+        if r == 0 {
+            break;
+        }
+        n += r;
+    }
+    let text = String::from_utf8_lossy(&buf[..n]);
+    let line = text.lines().next().unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let proto = parts.next().unwrap_or("");
+    let code = parts.next().unwrap_or("");
+    if proto.starts_with("HTTP/1.") && code.starts_with('2') {
+        Ok(())
+    } else {
+        Err(format!("webhook replied {line:?}"))
+    }
+}
+
+fn parse_url(url: &str) -> Result<Url, String> {
+    let (tls, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("alert.webhook must start with http:// or https://".into());
+    };
+    let (hp, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hp.rsplit_once(':') {
+        Some((h, p)) => match p.parse::<u16>() {
+            Ok(port) => (h.to_string(), port),
+            Err(_) => (hp.to_string(), if tls { 443 } else { 80 }),
+        },
+        None => (hp.to_string(), if tls { 443 } else { 80 }),
+    };
+    if host.is_empty() {
+        return Err("alert.webhook has empty host".into());
+    }
+    Ok(Url { tls, host, host_header: hp.to_string(), port, path: path.to_string() })
+}
+
+fn resolve_url_dest(u: &Url) -> Result<SocketAddr, String> {
+    if let Ok(ip) = u.host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, u.port));
+    }
+    let addrs: Vec<SocketAddr> = (u.host.as_str(), u.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {}: {e}", u.host))?
+        .collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| format!("resolve {}: no address", u.host))
+}

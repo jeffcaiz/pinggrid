@@ -3,7 +3,13 @@
 # listen    : HTTP listen address
 # token     : if set, API requests must carry "Authorization: Bearer <token>" (the UI accepts ?token=)
 # probe     : defaults for every target
-# ca_file   : CA bundle for HTTPS probes (default /etc/ssl/certs/ca-certificates.crt)
+# ca_file   : CA bundle for HTTPS probes and webhooks (default /etc/ssl/certs/ca-certificates.crt)
+# [alert]   : optional webhook alerts (JSON POST, http or https; certificates always verified)
+#   webhook : URL receiving {"event":"firing"|"resolved", ...}; host resolved with system DNS
+#   timeout : webhook request timeout (default 5s)
+#   loss_pct / median_ms / for_cycles / recover_cycles: global defaults
+#             (for_cycles and recover_cycles default to 3)
+#   egress  : optional egress for webhook requests (same fields as target.egress)
 # target    : one entry per probe target
 #   probe   : icmp | tcp | http      (tcp address is host:port; http accepts host[:port][/path],
 #             http://..., or https://host[:port]/path, default ports 80/443)
@@ -19,9 +25,23 @@
 #     mark   : fwmark (SO_MARK)
 #     dscp   : DSCP value 0-63 (sets IP_TOS = dscp << 2); or use tos directly
 #     source : source IP to bind
+#   [target.alert] : optional per-target alert overrides (same keys as global alert
+#             thresholds, plus enabled = false to disable alerts for this target);
+#             a target alerts if it has loss_pct and/or median_ms set either here or globally
 
 listen = "127.0.0.1:8080"
 # token = "change-me"
+
+# [alert]
+# webhook = "https://hooks.example.com/notify"
+# timeout = "5s"
+# loss_pct = 50
+# median_ms = 200
+# for_cycles = 3
+# recover_cycles = 3
+# [alert.egress]
+# device = "eth1"
+# dscp = 4
 
 [probe]
 interval = "20s"

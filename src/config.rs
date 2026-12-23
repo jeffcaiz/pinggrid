@@ -15,7 +15,39 @@ pub struct Config {
     #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
+    pub alert: AlertConfig,
+    #[serde(default)]
     pub target: Vec<Target>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AlertConfig {
+    pub webhook: Option<String>,
+    pub timeout: Option<String>,
+    pub egress: Option<Egress>,
+    pub loss_pct: Option<f32>,
+    pub median_ms: Option<f32>,
+    pub for_cycles: Option<u32>,
+    pub recover_cycles: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct TargetAlert {
+    pub enabled: Option<bool>,
+    pub loss_pct: Option<f32>,
+    pub median_ms: Option<f32>,
+    pub for_cycles: Option<u32>,
+    pub recover_cycles: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AlertRule {
+    pub loss_pct: Option<f32>,
+    pub median_ms: Option<f32>,
+    pub for_cycles: u32,
+    pub recover_cycles: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -75,6 +107,7 @@ pub struct Target {
     pub insecure: Option<bool>,
     pub ip: Option<String>,
     pub doh: Option<String>,
+    pub alert: Option<TargetAlert>,
     pub egress: Option<Egress>,
 }
 
@@ -108,6 +141,7 @@ pub struct TargetSpec {
     pub insecure: bool,
     pub ip: Option<IpAddr>,
     pub doh: Option<String>,
+    pub alert: Option<AlertRule>,
     pub egress: Egress,
 }
 
@@ -117,8 +151,31 @@ impl TargetSpec {
     }
 }
 
+fn check_threshold(name: &str, loss_pct: Option<f32>, median_ms: Option<f32>) -> Result<(), String> {
+    if let Some(v) = loss_pct {
+        if !v.is_finite() || v <= 0.0 || v > 100.0 {
+            return Err(format!("{name}: alert loss_pct must be in (0, 100]"));
+        }
+    }
+    if let Some(v) = median_ms {
+        if !v.is_finite() || v <= 0.0 {
+            return Err(format!("{name}: alert median_ms must be > 0"));
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn specs(&self) -> Result<Vec<TargetSpec>, String> {
+        if let Some(w) = &self.alert.webhook {
+            if !(w.starts_with("http://") || w.starts_with("https://")) {
+                return Err("alert.webhook must be an http:// or https:// URL".into());
+            }
+        }
+        if let Some(t) = &self.alert.timeout {
+            parse_dur(t).map_err(|e| format!("alert.timeout: {e}"))?;
+        }
+        check_threshold("alert", self.alert.loss_pct, self.alert.median_ms)?;
         let mut out = Vec::new();
         for t in &self.target {
             let interval = parse_dur(t.interval.as_deref().unwrap_or(&self.probe.interval))?;
@@ -143,6 +200,19 @@ impl Config {
                     return Err(format!("target {}: doh must be an https:// URL", t.name));
                 }
             }
+            let ta = t.alert.as_ref();
+            let enabled = ta.and_then(|a| a.enabled).unwrap_or(true);
+            let loss_pct = ta.and_then(|a| a.loss_pct).or(self.alert.loss_pct);
+            let median_ms = ta.and_then(|a| a.median_ms).or(self.alert.median_ms);
+            check_threshold(&format!("target {}", t.name), ta.and_then(|a| a.loss_pct), ta.and_then(|a| a.median_ms))?;
+            check_threshold(&format!("target {}", t.name), loss_pct, median_ms)?;
+            let for_cycles = ta.and_then(|a| a.for_cycles).or(self.alert.for_cycles).unwrap_or(3).max(1);
+            let recover_cycles = ta.and_then(|a| a.recover_cycles).or(self.alert.recover_cycles).unwrap_or(3).max(1);
+            let alert = if enabled && (loss_pct.is_some() || median_ms.is_some()) {
+                Some(AlertRule { loss_pct, median_ms, for_cycles, recover_cycles })
+            } else {
+                None
+            };
             out.push(TargetSpec {
                 name: t.name.clone(),
                 group: t.group.clone().unwrap_or_else(|| "default".into()),
@@ -155,6 +225,7 @@ impl Config {
                 insecure: t.insecure.unwrap_or(false),
                 ip,
                 doh: t.doh.clone(),
+                alert,
                 egress: t.egress.clone().unwrap_or_default(),
             });
         }

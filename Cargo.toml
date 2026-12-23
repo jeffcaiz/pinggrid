@@ -2,7 +2,7 @@
 name = "pinggrid"
 version = "0.1.0"
 edition = "2021"
-description = "Embedded-first latency monitor with smoke charts and multi-egress probing"
+description = "Embedded-first latency monitor with smoke charts, multi-egress probing and alerting"
 license = "MIT"
 
 [dependencies]
