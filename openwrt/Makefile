@@ -32,6 +32,7 @@ define Package/pinggrid-ui
   CATEGORY:=Network
   TITLE:=pinggrid static web UI
   DEPENDS:=+pinggrid
+  PKGARCH:=all
 endef
 
 define Package/pinggrid-ui/description

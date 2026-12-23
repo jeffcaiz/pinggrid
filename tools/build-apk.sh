@@ -18,16 +18,22 @@ cp -a ui "$PKGDIR/ui"
 cp target/aarch64-unknown-linux-musl/release/pinggrid "$PKGDIR/pinggrid"
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$VER/" "$PKGDIR/Makefile"
+LUCIDIR="$SDK/package/luci-app-pinggrid"
+rm -rf "$LUCIDIR"
+mkdir -p "$LUCIDIR"
+cp -a luci-app-pinggrid/. "$LUCIDIR/"
+sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$VER/" "$LUCIDIR/Makefile"
 (
   cd "$SDK"
   grep -q '^CONFIG_PACKAGE_pinggrid=' .config 2>/dev/null || echo "CONFIG_PACKAGE_pinggrid=m" >> .config
   grep -q '^CONFIG_PACKAGE_pinggrid-ui=' .config 2>/dev/null || echo "CONFIG_PACKAGE_pinggrid-ui=m" >> .config
   make defconfig >/dev/null
   make package/pinggrid/compile V=s
+  make package/luci-app-pinggrid/compile V=s
 )
 mkdir -p dist
 found=0
-for APK in $(find "$SDK/bin/packages" -name 'pinggrid-*.apk' -type f | sort); do
+for APK in $(find "$SDK/bin/packages" -type f \( -name 'pinggrid-*.apk' -o -name 'luci-app-pinggrid-*.apk' \) | sort); do
   cp "$APK" dist/
   echo "built dist/$(basename "$APK")"
   found=1

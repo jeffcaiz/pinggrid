@@ -1,0 +1,19 @@
+{
+  "luci-app-pinggrid": {
+    "description": "View the pinggrid dashboard via LuCI",
+    "read": {
+      "ubus": {
+        "session": [
+          "access"
+        ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "session": [
+          "access"
+        ]
+      }
+    }
+  }
+}
