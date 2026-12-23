@@ -11,6 +11,8 @@ pub struct Config {
     #[serde(default)]
     pub ca_file: Option<String>,
     #[serde(default)]
+    pub ui_dir: Option<String>,
+    #[serde(default)]
     pub probe: ProbeDefaults,
     #[serde(default)]
     pub storage: StorageConfig,
@@ -166,6 +168,10 @@ fn check_threshold(name: &str, loss_pct: Option<f32>, median_ms: Option<f32>) ->
 }
 
 impl Config {
+    pub fn ui_dir(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from(self.ui_dir.as_deref().unwrap_or("/usr/share/pinggrid/ui"))
+    }
+
     pub fn specs(&self) -> Result<Vec<TargetSpec>, String> {
         if let Some(w) = &self.alert.webhook {
             if !(w.starts_with("http://") || w.starts_with("https://")) {

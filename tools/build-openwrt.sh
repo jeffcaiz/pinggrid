@@ -41,6 +41,9 @@ cargo build --release --target aarch64-unknown-linux-musl \
   -Z build-std-features=optimize_for_size
 BIN=target/aarch64-unknown-linux-musl/release/pinggrid
 if ! upx -t "$BIN" >/dev/null 2>&1; then
+  # sstrip (drop section header table / trailing zeros) before UPX saves ~0.5 KB.
+  SSTRIP=$(ls "$SDK"/staging_dir/host/bin/sstrip 2>/dev/null | head -1)
+  [ -n "$SSTRIP" ] && "$SSTRIP" -z "$BIN"
   upx --lzma -q "$BIN"
 fi
 ls -la "$BIN"

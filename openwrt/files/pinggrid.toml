@@ -1,0 +1,23 @@
+# pinggrid configuration (see config.example.toml for every option)
+# After editing:
+#   /etc/init.d/pinggrid enable
+#   /etc/init.d/pinggrid start
+# The standalone web UI/API listens on loopback only by default; expose it
+# through a reverse proxy or LuCI rather than binding to the LAN directly.
+
+listen = "127.0.0.1:8099"
+# token = "change-me"
+# Static UI from the optional pinggrid-ui package (omit that package for API-only hosts)
+ui_dir = "/usr/share/pinggrid/ui"
+
+[probe]
+interval = "20s"
+count = 20
+timeout = "2s"
+min_gap = "20ms"
+
+[[target]]
+name = "gateway"
+group = "LAN"
+address = "192.168.1.1"
+probe = "icmp"

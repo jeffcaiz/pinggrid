@@ -1,22 +1,20 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::alerts::AlertStatus;
 use crate::config::Config;
 use crate::store::StoreHandle;
 
 pub struct App {
     pub cfg: Config,
     pub store: StoreHandle,
+    pub alerts: Arc<Mutex<HashMap<String, AlertStatus>>>,
 }
-
-const INDEX: &str = include_str!("../ui/index.html");
-const APP_JS: &str = include_str!("../ui/app.js");
-const STYLE: &str = include_str!("../ui/style.css");
 
 pub async fn serve(listener: TcpListener, app: Arc<App>) {
     loop {
@@ -68,9 +66,6 @@ async fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     let (path, qs) = target.split_once('?').unwrap_or((target, ""));
     let q = parse_query(qs);
     let (status, ctype, body): (u16, &'static str, Vec<u8>) = match path {
-        "/" => (200, "text/html; charset=utf-8", INDEX.as_bytes().to_vec()),
-        "/app.js" => (200, "text/javascript; charset=utf-8", APP_JS.as_bytes().to_vec()),
-        "/style.css" => (200, "text/css; charset=utf-8", STYLE.as_bytes().to_vec()),
         "/api/targets" => {
             if !authorized(&app.cfg, auth.as_deref(), &q) {
                 (401, "text/plain", b"unauthorized".to_vec())
@@ -88,9 +83,40 @@ async fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
                 }
             }
         }
-        _ => (404, "text/plain", b"not found".to_vec()),
+        p if p.starts_with("/api/") => (404, "text/plain", b"not found".to_vec()),
+        p => static_file(&app.cfg.ui_dir(), p),
     };
     respond(&mut stream, status, ctype, &body).await
+}
+
+
+fn static_file(root: &std::path::Path, url_path: &str) -> (u16, &'static str, Vec<u8>) {
+    let rel = url_path.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    let mut path = root.to_path_buf();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') || seg.contains('\0') {
+            return (404, "text/plain", b"not found".to_vec());
+        }
+        path.push(seg);
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let ctype = match ext.as_str() {
+                "html" => "text/html; charset=utf-8",
+                "js" => "text/javascript; charset=utf-8",
+                "css" => "text/css; charset=utf-8",
+                "svg" => "image/svg+xml",
+                "png" => "image/png",
+                "ico" => "image/x-icon",
+                "json" => "application/json",
+                _ => "application/octet-stream",
+            };
+            (200, ctype, bytes)
+        }
+        Err(_) => (404, "text/plain", b"UI not installed (set ui_dir or install pinggrid-ui)\n".to_vec()),
+    }
 }
 
 async fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
@@ -172,24 +198,50 @@ fn hex(c: u8) -> Option<u8> {
 
 fn targets_json(app: &App) -> String {
     let store = app.store.lock().unwrap();
+    let alerts = app.alerts.lock().unwrap();
     let mut groups: Vec<String> = Vec::new();
     let mut items = Vec::new();
     for (name, group) in &store.order {
         if !groups.contains(group) {
             groups.push(group.clone());
         }
-        let (last, loss, median, recv) = store
+        let (last, loss, median, recv, sent, min, max) = store
             .get(name)
             .and_then(|s| s.raw.back())
-            .map(|b| (b.ts, 100.0 * (1.0 - b.recv as f32 / b.sent.max(1) as f32), b.median, b.recv))
-            .unwrap_or((0, 100.0, 0, 0));
+            .map(|b| {
+                (
+                    b.ts,
+                    100.0 * (1.0 - b.recv as f32 / b.sent.max(1) as f32),
+                    b.median,
+                    b.recv,
+                    b.sent,
+                    b.min,
+                    b.max,
+                )
+            })
+            .unwrap_or((0, 100.0, 0, 0, 0, 0, 0));
+        let (address, probe) = app
+            .cfg
+            .target
+            .iter()
+            .find(|t| t.name == *name)
+            .map(|t| (t.address.clone(), format!("{:?}", t.probe).to_lowercase()))
+            .unwrap_or_default();
+        let st = alerts.get(name).copied().unwrap_or_default();
         items.push(json!({
             "name": name,
             "group": group,
+            "address": address,
+            "probe": probe,
             "last": last,
             "loss_pct": loss,
             "median_us": median,
+            "min_us": min,
+            "max_us": max,
+            "sent": sent,
             "recv": recv,
+            "alerting": st.firing,
+            "alert_since": if st.firing { st.since } else { 0 },
         }));
     }
     json!({"groups": groups, "targets": items}).to_string()

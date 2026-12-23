@@ -4,6 +4,8 @@
 # token     : if set, API requests must carry "Authorization: Bearer <token>" (the UI accepts ?token=)
 # probe     : defaults for every target
 # ca_file   : CA bundle for HTTPS probes and webhooks (default /etc/ssl/certs/ca-certificates.crt)
+# ui_dir    : optional directory with the static web UI (index.html etc.) served at /;
+#             default /usr/share/pinggrid/ui; if absent only the /api endpoints are served
 # [alert]   : optional webhook alerts (JSON POST, http or https; certificates always verified)
 #   webhook : URL receiving {"event":"firing"|"resolved", ...}; host resolved with system DNS
 #   timeout : webhook request timeout (default 5s)

@@ -9,7 +9,8 @@ mod storage;
 mod tls;
 mod store;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use config::Config;
 
@@ -70,12 +71,15 @@ fn main() {
         }
     };
     let ca = Arc::new(ca);
-    let alert_tx = alerts::start(&specs, &cfg, ca.clone()).unwrap_or_else(|e| {
+    let (alert_tx, alert_status) = match alerts::start(&specs, &cfg, ca.clone()).unwrap_or_else(|e| {
         eprintln!("pinggrid: {e}");
         std::process::exit(2);
-    });
+    }) {
+        Some(h) => (Some(h.tx), h.status),
+        None => (None, Arc::new(Mutex::new(HashMap::new()))),
+    };
     let shared = store::Store::new(&specs, persist, loaded, alert_tx);
-    let app = Arc::new(api::App { cfg: cfg.clone(), store: shared.clone() });
+    let app = Arc::new(api::App { cfg: cfg.clone(), store: shared.clone(), alerts: alert_status });
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

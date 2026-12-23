@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
@@ -44,7 +44,18 @@ struct Url {
     path: String,
 }
 
-pub fn start(specs: &[TargetSpec], cfg: &Config, ca: Arc<Vec<u8>>) -> Result<Option<Sender<(String, Sample)>>, String> {
+#[derive(Clone, Copy, Default)]
+pub struct AlertStatus {
+    pub firing: bool,
+    pub since: u64,
+}
+
+pub struct AlertHandle {
+    pub tx: Sender<(String, Sample)>,
+    pub status: Arc<Mutex<HashMap<String, AlertStatus>>>,
+}
+
+pub fn start(specs: &[TargetSpec], cfg: &Config, ca: Arc<Vec<u8>>) -> Result<Option<AlertHandle>, String> {
     let mut rules: HashMap<String, Rule> = HashMap::new();
     for s in specs {
         if let Some(alert) = &s.alert {
@@ -75,6 +86,8 @@ pub fn start(specs: &[TargetSpec], cfg: &Config, ca: Arc<Vec<u8>>) -> Result<Opt
         ca,
     };
     let (tx, rx) = mpsc::channel::<(String, Sample)>();
+    let status: Arc<Mutex<HashMap<String, AlertStatus>>> = Arc::new(Mutex::new(HashMap::new()));
+    let status_thread = status.clone();
     std::thread::Builder::new()
         .name("alerts".into())
         .stack_size(128 * 1024)
@@ -102,6 +115,10 @@ pub fn start(specs: &[TargetSpec], cfg: &Config, ca: Arc<Vec<u8>>) -> Result<Opt
                             st.firing = true;
                             st.bad = 0;
                             st.fired_at = sample.ts;
+                            status_thread.lock().unwrap().insert(
+                                rule.name.clone(),
+                                AlertStatus { firing: true, since: sample.ts },
+                            );
                             let mut reasons = Vec::new();
                             if loss_hit {
                                 reasons.push("loss_pct");
@@ -120,6 +137,7 @@ pub fn start(specs: &[TargetSpec], cfg: &Config, ca: Arc<Vec<u8>>) -> Result<Opt
                         if st.good >= rule.alert.recover_cycles {
                             st.firing = false;
                             st.good = 0;
+                            status_thread.lock().unwrap().remove(&rule.name);
                             let dur = sample.ts.saturating_sub(st.fired_at);
                             let body = payload("resolved", rule, &sample, loss, got, None, Some(dur));
                             send(&notifier, rule, &body);
@@ -129,7 +147,7 @@ pub fn start(specs: &[TargetSpec], cfg: &Config, ca: Arc<Vec<u8>>) -> Result<Opt
             }
         })
         .expect("spawn alert thread");
-    Ok(Some(tx))
+    Ok(Some(AlertHandle { tx, status }))
 }
 
 fn payload(
