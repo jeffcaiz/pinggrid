@@ -36,6 +36,26 @@ The daemon has no embedded HTML; hosts that do not need a UI can install only th
 
 ## Quick start (generic Linux)
 
+Prebuilt generic-server artifacts (x86_64 Linux, glibc) are attached to GitHub Releases:
+
+- `pinggrid-<version>-linux-x86_64.tar.gz`: daemon binary, `config.example.toml`, README, LICENSE. The binary links glibc dynamically and bundles mbedTLS statically (no runtime mbedTLS dependency), and is built with the `server` Cargo profile: standard release settings (opt-level 3, no LTO, unwinding panics, symbols retained for backtraces, debug info stripped), no UPX/sstrip.
+- `pinggrid-ui-<version>.tar.gz`: bare static UI (`index.html`, `app.js`, `style.css`, `config.js`, `nginx.conf.example`), usable with any static web server.
+
+The UI talks to the API at relative `/api/...` by default. Two ways to point it at the daemon:
+
+1. **Same-origin reverse proxy (recommended)**: serve `pinggrid-ui/` at `/` and proxy `/api/` to the daemon (see `nginx.conf.example`). No API address or CORS configuration is needed.
+2. **Separate origin**: edit `pinggrid-ui/config.js` and set `window.PINGGRID_API_BASE = 'http://server:8099'`; configure the daemon with a reachable `listen = "0.0.0.0:8099"` and `cors_origin` (the UI origin, or `"*"`). The daemon enables CORS headers and `OPTIONS` preflight only when `cors_origin` is set. The statically served `index.html` also accepts `<meta name="pinggrid-api-base" content="...">`.
+
+The bare UI can also be served directly by the daemon: put the `pinggrid-ui/` files in a directory and set `ui_dir` to it.
+
+To build the generic server binary and UI tarball locally (downloads and compiles mbedTLS 3.6.7 statically into a cache under `/tmp`):
+```sh
+./tools/build-server.sh
+```
+Outputs: `dist/pinggrid-<version>-linux-x86_64.tar.gz` and `dist/pinggrid-ui-<version>.tar.gz`.
+
+For a quick development build against the host's system mbedTLS:
+
 ```sh
 cargo build --release
 ./target/release/pinggrid config.example.toml
@@ -101,7 +121,7 @@ The service reads `/etc/config/pinggrid`. Configure targets and options from **S
 
 ## GitHub Actions
 
-`.github/workflows/build.yml` builds all three architectures in a matrix on every push/PR and uploads the apks as artifacts. Pushing a `v*` tag also creates/updates a GitHub Release with all apks and `SHA256SUMS` (artifact names include the package architecture).
+`.github/workflows/build.yml` builds all three OpenWrt architectures in a matrix plus the generic x86_64 server binary and bare UI on every push/PR and uploads the artifacts. Pushing a `v*` tag also creates/updates a GitHub Release with all apks, the two generic Linux tarballs and `SHA256SUMS`.
 
 Each matrix job downloads the pinned OpenWrt 25.12.6 SDK and UPX 5.2.0, compiles mbedTLS in the SDK staging tree, installs Rust 1.100.1 + `rust-src`, and runs `tools/build-apk.sh` with the matching `OPENWRT_ARCH`. Packages are unsigned; install with `apk add --allow-untrusted`.
 

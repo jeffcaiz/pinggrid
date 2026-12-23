@@ -1,0 +1,16 @@
+# Example nginx site for PingGrid's bare UI, same-origin reverse proxy.
+# Copy index.html, app.js, style.css, config.js to /var/www/pinggrid-ui
+server {
+    listen 80;
+    server_name _;
+    root /var/www/pinggrid-ui;
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8099;
+        proxy_set_header Host $host;
+    }
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}

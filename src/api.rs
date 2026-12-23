@@ -49,8 +49,9 @@ async fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     let mut lines = text.split("\r\n");
     let req = lines.next().unwrap_or("");
     let mut parts = req.split_whitespace();
-    let (Some("GET"), Some(target)) = (parts.next(), parts.next()) else {
-        return respond(&mut stream, 405, "text/plain", b"method not allowed").await;
+    let (method, target) = match (parts.next(), parts.next()) {
+        (Some(m), Some(t)) => (m, t),
+        _ => return respond(&mut stream, 405, "text/plain", b"method not allowed", None).await,
     };
     let mut auth: Option<String> = None;
     for l in lines {
@@ -65,6 +66,16 @@ async fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     }
     let (path, qs) = target.split_once('?').unwrap_or((target, ""));
     let q = parse_query(qs);
+    let cors = if path.starts_with("/api/") { app.cfg.cors_origin.as_deref() } else { None };
+    if method == "OPTIONS" {
+        if cors.is_some() && path.starts_with("/api/") {
+            return respond(&mut stream, 204, "text/plain", b"", cors).await;
+        }
+        return respond(&mut stream, 405, "text/plain", b"method not allowed", None).await;
+    }
+    if method != "GET" {
+        return respond(&mut stream, 405, "text/plain", b"method not allowed", None).await;
+    }
     let (status, ctype, body): (u16, &'static str, Vec<u8>) = match path {
         "/api/targets" => {
             if !authorized(&app.cfg, auth.as_deref(), &q) {
@@ -86,7 +97,7 @@ async fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
         p if p.starts_with("/api/") => (404, "text/plain", b"not found".to_vec()),
         p => static_file(&app.cfg.ui_dir(), p),
     };
-    respond(&mut stream, status, ctype, &body).await
+    respond(&mut stream, status, ctype, &body, cors).await
 }
 
 
@@ -123,19 +134,26 @@ fn static_file(root: &std::path::Path, url_path: &str) -> (u16, &'static str, Ve
     }
 }
 
-async fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+async fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8], cors: Option<&str>) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         _ => "Error",
     };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         body.len()
     );
+    if let Some(origin) = cors {
+        head.push_str(&format!(
+            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: Authorization\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\n"
+        ));
+    }
+    head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body).await?;
     stream.shutdown().await

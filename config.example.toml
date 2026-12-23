@@ -6,6 +6,8 @@
 # ca_file   : CA bundle for HTTPS probes and webhooks (default /etc/ssl/certs/ca-certificates.crt)
 # ui_dir    : optional directory with the static web UI (index.html etc.) served at /;
 #             default /usr/share/pinggrid/ui; if absent only the /api endpoints are served
+# cors_origin: optional CORS origin for API responses when a standalone UI runs on another
+#             origin (e.g. "http://ui.example.com", or "*"); unset = no CORS headers
 # [alert]   : optional webhook alerts (JSON POST, http or https; certificates always verified)
 #   webhook : URL receiving {"event":"firing"|"resolved", ...}; host resolved with system DNS
 #   timeout : webhook request timeout (default 5s)
@@ -33,6 +35,7 @@
 
 listen = "127.0.0.1:8080"
 # token = "change-me"
+# cors_origin = "http://ui.example.com"
 
 # [alert]
 # webhook = "https://hooks.example.com/notify"

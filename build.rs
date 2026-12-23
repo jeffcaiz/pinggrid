@@ -6,10 +6,12 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=src/tls_shim.c");
     println!("cargo:rerun-if-env-changed=OPENWRT_SDK");
+    println!("cargo:rerun-if-env-changed=PINGGRID_MBEDTLS_DIR");
     let target = std::env::var("TARGET").unwrap();
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let obj = out.join("tls_shim.o");
 
+    let static_root = std::env::var("PINGGRID_MBEDTLS_DIR").ok().map(PathBuf::from);
     let (cc, inc, libdir): (String, PathBuf, Option<PathBuf>) = if target.contains("musl") {
         let sdk = find_sdk().expect("OpenWrt SDK not found: set OPENWRT_SDK to the openwrt-sdk-* directory");
         let staging = sdk.join("staging_dir");
@@ -18,6 +20,11 @@ fn main() {
         let gcc = find_cross_gcc(&staging)
             .unwrap_or_else(|| panic!("no *-openwrt-linux-musl*-gcc toolchain in {}", staging.display()));
         (gcc.to_string_lossy().into_owned(), tgt.join("usr/include"), Some(tgt.join("usr/lib")))
+    } else if let Some(root) = &static_root {
+        let cc = std::env::var(format!("CC_{}", target.replace('-', "_")))
+            .or_else(|_| std::env::var("CC"))
+            .unwrap_or_else(|_| "cc".into());
+        (cc, root.join("include"), Some(root.join("lib")))
     } else {
         (
             std::env::var("CC").unwrap_or_else(|_| "cc".into()),
@@ -43,12 +50,19 @@ fn main() {
     // Emit the object and libraries together, in order: some OpenWrt toolchains
     // link with --as-needed, which would drop -lmbedtls if it precedes the object.
     println!("cargo:rustc-link-arg={}", obj.display());
-    if let Some(libdir) = libdir {
-        println!("cargo:rustc-link-arg=-L{}", libdir.display());
+    if !target.contains("musl") && static_root.is_some() {
+        let libdir = libdir.as_ref().unwrap();
+        for lib in ["mbedtls", "mbedx509", "mbedcrypto"] {
+            println!("cargo:rustc-link-arg={}", libdir.join(format!("lib{lib}.a")).display());
+        }
+    } else {
+        if let Some(libdir) = libdir {
+            println!("cargo:rustc-link-arg=-L{}", libdir.display());
+        }
+        println!("cargo:rustc-link-arg=-lmbedtls");
+        println!("cargo:rustc-link-arg=-lmbedx509");
+        println!("cargo:rustc-link-arg=-lmbedcrypto");
     }
-    println!("cargo:rustc-link-arg=-lmbedtls");
-    println!("cargo:rustc-link-arg=-lmbedx509");
-    println!("cargo:rustc-link-arg=-lmbedcrypto");
 }
 
 fn find_sdk() -> Option<PathBuf> {

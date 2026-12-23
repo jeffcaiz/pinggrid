@@ -13,6 +13,8 @@ pub struct Config {
     #[serde(default)]
     pub ui_dir: Option<String>,
     #[serde(default)]
+    pub cors_origin: Option<String>,
+    #[serde(default)]
     pub probe: ProbeDefaults,
     #[serde(default)]
     pub storage: StorageConfig,
@@ -183,6 +185,14 @@ impl Config {
         }
         if let Some(t) = &self.alert.timeout {
             parse_dur(t).map_err(|e| format!("alert.timeout: {e}"))?;
+        }
+        if let Some(o) = &self.cors_origin {
+            if o != "*" && !(o.starts_with("http://") || o.starts_with("https://")) {
+                return Err("cors_origin must be \"*\" or an http(s):// origin".into());
+            }
+            if o.chars().any(|c| c.is_control() || c.is_whitespace()) || o.len() > 512 {
+                return Err("cors_origin contains whitespace/control characters or is too long".into());
+            }
         }
         check_threshold("alert", self.alert.loss_pct, self.alert.median_ms)?;
         let mut out = Vec::new();

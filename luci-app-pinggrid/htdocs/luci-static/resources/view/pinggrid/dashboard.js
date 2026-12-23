@@ -79,6 +79,7 @@ function buildSrcdoc({ html, js, css }, prefs) {
 		`<script>(${bootstrap.toString()})(${prefsJson});</script>`;
 	return html
 		.replace('<head>', inject)
+		.replace('<script src="./config.js"></script>\n', '')
 		.replaceAll('./app.js', 'data:text/javascript;base64,' + js)
 		.replaceAll('./style.css', 'data:text/css;base64,' + css);
 }

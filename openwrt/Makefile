@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=pinggrid
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 PKG_LICENSE:=MIT
 
 # The binary is already stripped and UPX-packed (no section headers).
@@ -63,6 +63,7 @@ define Package/pinggrid-ui/install
 	$(INSTALL_DATA) $(CURDIR)/ui/index.html $(1)/usr/share/pinggrid/ui/index.html
 	$(INSTALL_DATA) $(CURDIR)/ui/app.js $(1)/usr/share/pinggrid/ui/app.js
 	$(INSTALL_DATA) $(CURDIR)/ui/style.css $(1)/usr/share/pinggrid/ui/style.css
+	$(INSTALL_DATA) $(CURDIR)/ui/config.js $(1)/usr/share/pinggrid/ui/config.js
 endef
 
 $(eval $(call BuildPackage,pinggrid))

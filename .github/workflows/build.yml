@@ -1,4 +1,4 @@
-name: Build OpenWrt packages
+name: Build packages and server artifacts
 
 on:
   push:
@@ -101,22 +101,58 @@ jobs:
           path: dist/*.apk
           if-no-files-found: error
 
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates curl build-essential bzip2
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          rustc --version
+
+      - name: Build generic x86_64 server binary and bare UI
+        run: ./tools/build-server.sh
+
+      - name: Upload server artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-artifacts
+          path: |
+            dist/pinggrid-*-linux-x86_64.tar.gz
+            dist/pinggrid-ui-*.tar.gz
+          if-no-files-found: error
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, server]
     runs-on: ubuntu-24.04
     steps:
-      - name: Download artifacts
+      - name: Download OpenWrt artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           pattern: openwrt-apks-*
           merge-multiple: true
 
+      - name: Download server artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: server-artifacts
+          merge-multiple: true
+
       - name: Checksums
         run: |
           cd dist
-          sha256sum *.apk > SHA256SUMS
+          sha256sum *.apk *.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish release
@@ -127,7 +163,7 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.apk dist/SHA256SUMS --clobber
+            gh release upload "$TAG" dist/*.apk dist/*.tar.gz dist/SHA256SUMS --clobber
           else
-            gh release create "$TAG" dist/*.apk dist/SHA256SUMS --title "$TAG" --generate-notes
+            gh release create "$TAG" dist/*.apk dist/*.tar.gz dist/SHA256SUMS --title "$TAG" --generate-notes
           fi

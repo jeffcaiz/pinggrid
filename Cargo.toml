@@ -19,3 +19,14 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Generic Linux server profile: standard release settings, keeping symbols
+# (backtraces) with debug info stripped; no size-minimization flags.
+[profile.server]
+inherits = "release"
+opt-level = 3
+lto = false
+codegen-units = 16
+panic = "unwind"
+strip = "debuginfo"
+debug = false
