@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-pinggrid
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=MIT
 
 include $(INCLUDE_DIR)/package.mk
@@ -12,13 +12,13 @@ define Package/luci-app-pinggrid
   SECTION:=luci
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
-  TITLE:=pinggrid dashboard for LuCI
+  TITLE:=PingGrid dashboard for LuCI
   DEPENDS:=+luci-base +ucode-mod-fs +ucode-mod-socket +pinggrid +pinggrid-ui
   PKGARCH:=all
 endef
 
 define Package/luci-app-pinggrid/description
- Shows the pinggrid smoke charts inside LuCI (Services -> pinggrid) using
+ Shows the PingGrid smoke charts inside LuCI (Services -> pinggrid) using
  the LuCI session login. API requests are proxied to the local daemon.
 endef
 

@@ -131,13 +131,45 @@ return view.extend({
 	handleReset: null,
 
 	render() {
-		const box = E('div', {}, [_('Loading pinggrid…')]);
+		const style = E('style', {}, `
+.pg-fs-bar { display:flex; align-items:center; justify-content:flex-end; gap:.5rem; padding:.1rem 0 .5rem; }
+.pg-fs-title { display:none; margin-right:auto; font-weight:600; color:#ccc; }
+.pg-fs-wrap:fullscreen { display:flex; flex-direction:column; width:100vw; height:100vh; background:#0f1216; }
+.pg-fs-wrap:fullscreen .pg-fs-title { display:inline; }
+.pg-fs-wrap:fullscreen .pg-fs-bar { padding:.55rem 1rem; background:#171b21; border-bottom:1px solid #2a313b; }
+.pg-fs-wrap:fullscreen .pg-fs-frame { flex:1 1 auto; height:auto !important; min-height:0 !important; border-radius:0; }
+`);
+		const box = E('div', {}, [_('Loading PingGrid…')]);
 		const frame = E('iframe', {
-			title: 'pinggrid',
+			title: 'PingGrid',
+			'class': 'pg-fs-frame',
 			sandbox: 'allow-scripts allow-modals',
 			referrerpolicy: 'no-referrer',
-			style: 'width:100%;height:76vh;min-height:480px;border:0;display:block'
+			style: 'width:100%;height:76vh;min-height:480px;border:0;display:block;border-radius:6px'
 		});
+		const btn = E('button', {
+			type: 'button',
+			'class': 'btn cbi-button cbi-button-neutral',
+			click: () => {
+				if (document.fullscreenElement === wrap)
+					document.exitFullscreen();
+				else if (wrap.requestFullscreen)
+					wrap.requestFullscreen().catch((err) => showWarn(err.message || String(err)));
+				else
+					showWarn(_('Fullscreen is not supported by this browser'));
+			}
+		}, [_('Fullscreen')]);
+		const bar = E('div', { 'class': 'pg-fs-bar' }, [
+			E('span', { 'class': 'pg-fs-title' }, _('PingGrid - Dashboard')),
+			btn
+		]);
+		const wrap = E('div', { 'class': 'pg-fs-wrap' }, [bar, frame]);
+		document.addEventListener('fullscreenchange', () => {
+			const on = document.fullscreenElement === wrap;
+			btn.textContent = on ? _('Exit Fullscreen') : _('Fullscreen');
+			requestAnimationFrame(() => fitFrame(frame));
+		});
+
 		const warnText = E('span');
 		const warn = E('div', {
 			'class': 'alert-message warning',
@@ -162,7 +194,7 @@ return view.extend({
 		bridge({ assets: true }).then((assets) => {
 			frame.srcdoc = buildSrcdoc(assets, displayPrefs());
 			attachFrameBridge(frame, (err) => showWarn(err.message || String(err)));
-			box.replaceChildren(frame);
+			box.replaceChildren(wrap);
 			fitFrame(frame);
 			window.addEventListener('resize', () => fitFrame(frame));
 		}).catch((err) => {
@@ -170,6 +202,12 @@ return view.extend({
 			showWarn(err.message || String(err));
 		});
 
-		return E('div', {}, [warn, box]);
+		return E('div', { 'class': 'cbi-map' }, [
+			style,
+			E('h2', { 'name': 'content' }, _('PingGrid - Dashboard')),
+			E('div', { 'class': 'cbi-map-descr' }, _('Latency and loss overview grouped by target group. Save/change settings in Targets, Alerts and Settings.')),
+			warn,
+			box
+		]);
 	}
 });

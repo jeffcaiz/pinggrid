@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=pinggrid
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=MIT
 
 # The binary is already stripped and UPX-packed (no section headers).
@@ -14,12 +14,12 @@ include $(INCLUDE_DIR)/package.mk
 define Package/pinggrid
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=Embedded-first latency monitor with smoke charts
+  TITLE:=PingGrid - embedded-first latency monitor with smoke charts
   DEPENDS:=+libmbedtls21 +ca-bundle +libgcc1 +ucode +ucode-mod-uci
 endef
 
 define Package/pinggrid/description
- Embedded-first latency monitor: ICMP/TCP/HTTP(S) probes with per-target
+ PingGrid: embedded-first latency monitor: ICMP/TCP/HTTP(S) probes with per-target
  egress selection, flash-friendly persistence, web UI and webhook alerts.
 endef
 
@@ -30,13 +30,13 @@ endef
 define Package/pinggrid-ui
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=pinggrid static web UI
+  TITLE:=PingGrid static web UI
   DEPENDS:=+pinggrid
   PKGARCH:=all
 endef
 
 define Package/pinggrid-ui/description
- Static HTML/JS/CSS front end for pinggrid, served by the daemon from its
+ Static HTML/JS/CSS front end for PingGrid, served by the daemon from its
  ui_dir (/usr/share/pinggrid/ui). Omit this package for API-only hosts.
 endef
 

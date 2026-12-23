@@ -1,6 +1,6 @@
 {
   "admin/services/pinggrid": {
-    "title": "pinggrid",
+    "title": "PingGrid",
     "action": {
       "type": "firstchild"
     },

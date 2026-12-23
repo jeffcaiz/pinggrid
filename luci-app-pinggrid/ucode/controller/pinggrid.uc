@@ -11,13 +11,13 @@ const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_PORT = 8099;
 
 const ERROR_MAP = {
-	assets:   [503, 'Service Unavailable', 'pinggrid-ui is not installed'],
-	connect:  [503, 'Service Unavailable', 'Cannot connect to local pinggrid daemon'],
-	timeout:  [504, 'Gateway Timeout', 'pinggrid API request timed out'],
+	assets:   [503, 'Service Unavailable', 'PingGrid UI is not installed'],
+	connect:  [503, 'Service Unavailable', 'Cannot connect to local PingGrid daemon'],
+	timeout:  [504, 'Gateway Timeout', 'PingGrid API request timed out'],
 	size:     [413, 'Payload Too Large', 'Response exceeds size limit'],
 	invalid:  [400, 'Bad Request', 'Invalid request'],
-	send:     [502, 'Bad Gateway', 'Could not send request to pinggrid daemon'],
-	response: [502, 'Bad Gateway', 'Invalid response from pinggrid daemon']
+	send:     [502, 'Bad Gateway', 'Could not send request to PingGrid daemon'],
+	response: [502, 'Bad Gateway', 'Invalid response from PingGrid daemon']
 };
 
 function daemonConfig() {
@@ -98,7 +98,7 @@ function readEnvelope() {
 function sendError(err) {
 	let raw = (err && err.message != null) ? ('' + err.message) : ('' + err);
 	let code = match(raw, /^([a-z]+)/)?.[1] || 'backend';
-	let entry = ERROR_MAP[code] || [502, 'Bad Gateway', 'pinggrid API request failed'];
+	let entry = ERROR_MAP[code] || [502, 'Bad Gateway', 'PingGrid API request failed'];
 	http.status(entry[0], entry[1]);
 	http.write_json({ code, error: entry[2] });
 }

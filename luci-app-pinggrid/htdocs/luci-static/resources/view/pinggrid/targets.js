@@ -186,7 +186,7 @@ return view.extend({
 	},
 
 	render() {
-		const m = new form.Map('pinggrid', _('pinggrid - Targets'),
+		const m = new form.Map('pinggrid', _('PingGrid - Targets'),
 			_('Targets are grouped by their Group field. Use Add inside a group to create a target there; change the Group field in the Edit dialog to move a target or create a new group.'));
 
 		const build = function() {

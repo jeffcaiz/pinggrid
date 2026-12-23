@@ -43,8 +43,8 @@ return view.extend({
 
 	render() {
 		let s, o;
-		const m = new form.Map('pinggrid', _('pinggrid - Settings'),
-			_('Daemon, HTTP, probe default and storage settings. Saved to /etc/config/pinggrid; the service regenerates /etc/pinggrid/config.toml and restarts when changes are applied.'));
+		const m = new form.Map('pinggrid', _('PingGrid - Settings'),
+			_('PingGrid daemon, HTTP, probe default and storage settings. Saved to /etc/config/pinggrid; the service regenerates /etc/pinggrid/config.toml and restarts when changes are applied.'));
 
 		s = m.section(form.NamedSection, 'main', 'pinggrid', _('General'));
 		s.addremove = false;

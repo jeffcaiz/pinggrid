@@ -69,8 +69,8 @@ return view.extend({
 
 	render() {
 		let s, o;
-		const m = new form.Map('pinggrid', _('pinggrid - Alerts'),
-			_('Global alert defaults. Per-target overrides are edited in Targets.'));
+		const m = new form.Map('pinggrid', _('PingGrid - Alerts'),
+			_('PingGrid global alert defaults. Per-target overrides are edited in Targets.'));
 
 		s = m.section(form.NamedSection, 'global', 'alert', _('Alert defaults'));
 		s.addremove = false;
