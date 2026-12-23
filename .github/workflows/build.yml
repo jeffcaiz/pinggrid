@@ -1,0 +1,97 @@
+name: Build OpenWrt packages
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OPENWRT_RELEASE: 25.12.6
+      OPENWRT_SDK_URL: https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/openwrt-sdk-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+      OPENWRT_SDK_SHA256: 1c04ac47bdfc361d6aab299eb520d570e368013dedcb8d29cf39dc7168ae642e
+      RUST_TOOLCHAIN: 1.100.1
+      UPX_URL: https://github.com/upx/upx/releases/download/v5.2.0/upx-5.2.0-amd64_linux.tar.xz
+      UPX_SHA256: 3db5d3294707439db97866feab8d75d800f028f48481a40547411824da4288a1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates curl rsync xz-utils zstd
+
+      - name: Install Rust toolchain and rust-src
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-src
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: Install UPX
+        run: |
+          curl -fsSL "$UPX_URL" -o /tmp/upx.tar.xz
+          echo "$UPX_SHA256  /tmp/upx.tar.xz" | sha256sum -c -
+          mkdir -p "$HOME/.local/upx"
+          tar -xJf /tmp/upx.tar.xz -C "$HOME/.local/upx" --strip-components=1
+          echo "$HOME/.local/upx" >> "$GITHUB_PATH"
+          "$HOME/.local/upx/upx" --version
+
+      - name: Download OpenWrt SDK
+        run: |
+          mkdir -p /tmp/sdk
+          curl -fsSL "$OPENWRT_SDK_URL" -o /tmp/sdk/sdk.tar.zst
+          echo "$OPENWRT_SDK_SHA256  /tmp/sdk/sdk.tar.zst" | sha256sum -c -
+          tar --zstd -xf /tmp/sdk/sdk.tar.zst -C /tmp/sdk
+          SDK=$(ls -d /tmp/sdk/openwrt-sdk-* | head -1)
+          test -n "$SDK"
+          echo "OPENWRT_SDK=$SDK" >> "$GITHUB_ENV"
+
+      - name: Build mbedTLS in SDK staging
+        run: |
+          curl -fsSL "https://codeload.github.com/openwrt/openwrt/tar.gz/refs/tags/v${OPENWRT_RELEASE}" -o /tmp/openwrt-src.tar.gz
+          rm -rf /tmp/openwrt-src "$OPENWRT_SDK/package/libs/mbedtls"
+          mkdir -p /tmp/openwrt-src "$OPENWRT_SDK/package/libs"
+          tar -xzf /tmp/openwrt-src.tar.gz -C /tmp/openwrt-src --strip-components=1 --wildcards '*/package/libs/mbedtls'
+          cp -a /tmp/openwrt-src/package/libs/mbedtls "$OPENWRT_SDK/package/libs/mbedtls"
+          cd "$OPENWRT_SDK"
+          make defconfig
+          make package/libs/mbedtls/compile -j"$(nproc)"
+          test -f staging_dir/target-aarch64_cortex-a53_musl/usr/include/mbedtls/ssl.h
+          test -f staging_dir/target-aarch64_cortex-a53_musl/usr/lib/libmbedtls.so
+
+      - name: Build packages
+        run: ./tools/build-apk.sh
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum *.apk > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-apks
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.apk dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" dist/*.apk dist/SHA256SUMS --title "$TAG" --generate-notes
+          fi

@@ -1,0 +1,101 @@
+# PingGrid
+
+Embedded-first latency monitor (SmokePing-like): ICMP / TCP / HTTP(S) probes with per-target egress selection, smoke charts, append-only persistence and webhook alerts. Primary target is OpenWrt routers (128 MB RAM + 32 MB NOR floor), generic Linux works too.
+
+## Features
+
+- **Probes**: ICMP (single scheduler, >=20 ms spacing between any two packets), TCP connect, HTTP/HTTPS time-to-first-byte.
+- **HTTPS**: uses the system mbedTLS through a small C shim (`src/tls_shim.c`) and the system CA bundle, so TLS only costs a few KB of binary. Per-target `insecure` skips certificate verification for probing only (webhooks always verify).
+- **Egress per target**: bind device, fwmark, DSCP/TOS, source IP.
+- **Resolution**: system DNS by default; optional `ip = "x.x.x.x"` pinning (hostname kept for SNI/Host/cert) or `doh = "https://<ip>/dns-query"` over the target's own egress.
+- **Storage**: memory-first with raw samples + 1m/5m/1h rollups; optional append-only persistence (`dir`), batched flush with one fsync, configurable retention.
+- **Alerts**: per-target loss/latency thresholds with global defaults, `for_cycles` / `recover_cycles`, JSON `firing` / `resolved` webhook over HTTP(S).
+- **Web API / UI**: hand-written minimal GET-only HTTP API, bearer token optional. UI is a separate static module (`pinggrid-ui`); LuCI wrapper (`luci-app-pinggrid`) reuses LuCI login with a sandboxed iframe and a proxy to the loopback daemon.
+- **OpenWrt config**: UCI (`/etc/config/pinggrid`) is canonical; init generates `/etc/pinggrid/config.toml` via `genconfig.uc`. LuCI pages: Dashboard, Targets, Alerts, Settings.
+
+## Architecture
+
+```
+                 +-----------------------------+
+ probes          |  pinggrid daemon            |  HTTP API (127.0.0.1:8099 by default)
+ ICMP/TCP/HTTP ->|  - scheduler / stats        |<- /api/targets, /api/series
+                 |  - storage / alerts         |-> optional static UI from ui_dir
+                 +-----------------------------+
+                              ^
+        /etc/config/pinggrid (UCI) --genconfig.uc--> /etc/pinggrid/config.toml
+                              ^
+                 +-----------------------------+
+                 |  luci-app-pinggrid          |  LuCI menu: Dashboard | Targets | Alerts | Settings
+                 |  session/ACL + ucode proxy  |  (sandboxed iframe + pinggrid-ui assets)
+                 +-----------------------------+
+                              ^
+                       ui/ (pinggrid-ui package -> /usr/share/pinggrid/ui)
+```
+
+The daemon has no embedded HTML; hosts that do not need a UI can install only the `pinggrid` package and use the API.
+
+## Quick start (generic Linux)
+
+```sh
+cargo build --release
+./target/release/pinggrid config.example.toml
+```
+
+Host build needs a C compiler and mbedTLS development files (`mbedtls` on Arch, `libmbedtls-dev` on Debian/Ubuntu). Edit `config.example.toml` (TOML, comments supported) and put the `ui/` files on disk, then set `ui_dir = "/path/to/ui"` to serve the standalone UI from the daemon (or front it with any static server / reverse proxy).
+
+See `config.example.toml` for all options: probe defaults, targets, `egress`, `ip`/`doh`, `insecure`, `[alert]` / `[target.alert]`. API endpoints:
+
+- `GET /api/targets` — groups, latest values, alert state (token via `Authorization: Bearer <token>` or `?token=`)
+- `GET /api/series?name=<target>&bucket=raw|1m|5m|1h` — chart points `[ts, median_us, min_us, max_us, loss_pct]`
+
+## OpenWrt build
+
+Packages are built as prebuilt-binary `.apk`s with the official OpenWrt SDK:
+
+- `pinggrid`: daemon binary + procd init + UCI config + `genconfig.uc`
+- `pinggrid-ui`: static UI files under `/usr/share/pinggrid/ui` (noarch)
+- `luci-app-pinggrid`: LuCI menu/views/controller/ACL + `uci pinggrid` access (noarch)
+
+### Local build requirements
+
+- Linux x86_64 with `rsync`, `zstd`, `upx` (5.x), `curl`
+- Rust toolchain with `rust-src`, pinned to the version tested with `-Z build-std` (`1.100.1`); the OpenWrt script sets `RUSTC_BOOTSTRAP=1` and builds `std` with `optimize_for_size` + `panic=immediate-abort` for size
+- OpenWrt SDK 25.12.6 for `mediatek/filogic` (aarch64_cortex-a53), extracted to `/tmp/sdk/openwrt-sdk-*` or pointed to by `OPENWRT_SDK`
+- mbedTLS built inside the SDK staging tree (the SDK does not ship base packages):
+  - copy `package/libs/mbedtls` from the OpenWrt `v25.12.6` source into `<sdk>/package/libs/`
+  - `cd <sdk> && make defconfig && make package/libs/mbedtls/compile`
+
+```sh
+rustup toolchain install 1.100.1 --profile minimal --component rust-src
+rustup default 1.100.1
+./tools/build-apk.sh
+ls dist/*.apk
+```
+
+`tools/build-openwrt.sh` builds the dynamic aarch64/musl daemon (system mbedTLS, PIE, sstrip + UPX LZMA, ~167 KB), `tools/build-apk.sh` then builds all three packages. The scripts currently target `aarch64_cortex-a53` (mediatek/filogic); other CPU archs need the corresponding SDK and path adjustments.
+
+On the router:
+
+```sh
+apk add --allow-untrusted pinggrid-*.apk pinggrid-ui-*.apk luci-app-pinggrid-*.apk
+/etc/init.d/pinggrid enable
+/etc/init.d/pinggrid start
+```
+
+The service reads `/etc/config/pinggrid`. Configure targets and options from **Services → PingGrid** in LuCI (Dashboard / Targets / Alerts / Settings), or edit UCI directly; Save & Apply regenerates `/etc/pinggrid/config.toml` and restarts the service. The standalone API/UI listens on `127.0.0.1:8099` by default.
+
+## GitHub Actions
+
+`.github/workflows/build.yml` builds the three apks on every push/PR and uploads them as artifacts. Pushing a `v*` tag also creates/updates a GitHub Release with the apks and `SHA256SUMS`.
+
+The workflow downloads the pinned OpenWrt 25.12.6 SDK and UPX 5.2.0, compiles mbedTLS in the SDK staging tree, installs Rust 1.100.1 + `rust-src`, and runs `tools/build-apk.sh`. Packages are unsigned; install with `apk add --allow-untrusted`.
+
+## Notes and trade-offs
+
+- The aarch64 binary is UPX LZMA packed (~2.5x smaller on flash, slightly more RAM at runtime) and built with `-Z build-std`/`panic=immediate-abort`: panics terminate immediately without a message/backtrace. If a future Rust upgrade changes the unstable flags, the build fails visibly; pin `RUST_TOOLCHAIN` to the tested version.
+- The HTTP server only accepts `GET`, caps request size/time, rejects path traversal, compares tokens in constant time, and is meant to stay on loopback (use LuCI or a reverse proxy).
+- ICMP probing is serialized with >=20 ms spacing to coexist with vendor flood protections that drop closely spaced echo requests.
+
+## License
+
+MIT (see `LICENSE`).
