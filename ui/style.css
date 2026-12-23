@@ -171,3 +171,4 @@ canvas { display: block; width: 100%; height: 110px; cursor: crosshair; border-r
   .stats { grid-template-columns: repeat(2, 1fr); }
   #modal-canvas { height: 220px; }
 }
+.empty-state { margin: 2.5rem auto; padding: 1rem; max-width: 420px; text-align: center; color: var(--muted); border: 1px dashed var(--border); border-radius: var(--radius); }

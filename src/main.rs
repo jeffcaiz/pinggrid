@@ -29,8 +29,7 @@ fn main() {
         std::process::exit(2);
     });
     if specs.is_empty() {
-        eprintln!("pinggrid: no targets configured");
-        std::process::exit(2);
+        eprintln!("pinggrid: warning: no targets configured");
     }
     let (persist, loaded) = match cfg.storage.dir.as_deref() {
         Some(dir) => {

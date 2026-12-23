@@ -35,9 +35,35 @@
       ]
     }
   },
+  "admin/services/pinggrid/targets": {
+    "title": "Targets",
+    "order": 20,
+    "action": {
+      "type": "view",
+      "path": "pinggrid/targets"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-pinggrid"
+      ]
+    }
+  },
+  "admin/services/pinggrid/alerts": {
+    "title": "Alerts",
+    "order": 30,
+    "action": {
+      "type": "view",
+      "path": "pinggrid/alerts"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-pinggrid"
+      ]
+    }
+  },
   "admin/services/pinggrid/settings": {
     "title": "Settings",
-    "order": 20,
+    "order": 40,
     "action": {
       "type": "view",
       "path": "pinggrid/settings"

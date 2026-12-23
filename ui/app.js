@@ -504,6 +504,16 @@
           if (!modal.classList.contains('hidden')) modalChart.setData(card.series, windowSec);
         }
       });
+      let emptyEl = document.getElementById('empty-state');
+      if (!data.targets.length) {
+        if (!emptyEl) {
+          emptyEl = el('div', 'empty-state', '暂无监控目标，请在 LuCI 的 Targets 页面添加。');
+          emptyEl.id = 'empty-state';
+          groupEl.appendChild(emptyEl);
+        }
+      } else if (emptyEl) {
+        emptyEl.remove();
+      }
       connDot.className = 'conn-dot ok';
       updatedEl.textContent = '更新于 ' + clock();
     } catch (e) {
