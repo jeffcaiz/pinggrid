@@ -78,7 +78,7 @@ Packages are built as prebuilt-binary `.apk`s with the official OpenWrt SDK:
 
 ### Local build requirements
 
-- Linux x86_64 with `rsync`, `zstd`, `upx` (5.x), `curl`
+- Linux x86_64 with `rsync`, `zstd`, `curl`
 - Rust toolchain with `rust-src`, pinned to the version tested with `-Z build-std` (`1.100.1`); the OpenWrt script sets `RUSTC_BOOTSTRAP=1` and builds `std` with `optimize_for_size` + `panic=immediate-abort` for size
 - OpenWrt SDK 25.12.6 for `mediatek/filogic` (aarch64_cortex-a53), extracted to `/tmp/sdk/openwrt-sdk-*` or pointed to by `OPENWRT_SDK`
 - mbedTLS built inside the SDK staging tree (the SDK does not ship base packages):
@@ -100,7 +100,7 @@ Supported package architectures (`OPENWRT_ARCH`, default `aarch64_cortex-a53`):
 | `x86_64` | `x86_64-unknown-linux-musl` | `x86/64` | 50 |
 | `arm_cortex-a7_neon-vfpv4` | `armv7-unknown-linux-musleabihf` | `ipq40xx/generic` | 148 (ipq40xx, sunxi/cortexa7, ...) |
 
-`tools/build-openwrt.sh` builds the dynamic musl daemon for the selected architecture (system mbedTLS, PIE, sstrip + UPX LZMA, ~165–185 KB), `tools/build-apk.sh` then builds all three packages and writes `dist/<name>-<version>-<arch>.apk`:
+`tools/build-openwrt.sh` builds the dynamic musl daemon for the selected architecture (system mbedTLS, PIE, size-optimized std, sstrip; ~450 KB stripped ELF, no UPX), `tools/build-apk.sh` then builds all three packages and writes `dist/<name>-<version>-<arch>.apk`:
 
 ```sh
 OPENWRT_ARCH=x86_64 ./tools/build-apk.sh
@@ -123,11 +123,11 @@ The service reads `/etc/config/pinggrid`. Configure targets and options from **S
 
 `.github/workflows/build.yml` builds all three OpenWrt architectures in a matrix plus the generic x86_64 server binary and bare UI on every push/PR and uploads the artifacts. Pushing a `v*` tag also creates/updates a GitHub Release with all apks, the two generic Linux tarballs and `SHA256SUMS`.
 
-Each matrix job downloads the pinned OpenWrt 25.12.6 SDK and UPX 5.2.0, compiles mbedTLS in the SDK staging tree, installs Rust 1.100.1 + `rust-src`, and runs `tools/build-apk.sh` with the matching `OPENWRT_ARCH`. Packages are unsigned; install with `apk add --allow-untrusted`.
+Each matrix job downloads the pinned OpenWrt 25.12.6 SDK, compiles mbedTLS in the SDK staging tree, installs Rust 1.100.1 + `rust-src`, and runs `tools/build-apk.sh` with the matching `OPENWRT_ARCH`. Packages are unsigned; install with `apk add --allow-untrusted`.
 
 ## Notes and trade-offs
 
-- The aarch64 binary is UPX LZMA packed (~2.5x smaller on flash, slightly more RAM at runtime) and built with `-Z build-std`/`panic=immediate-abort`: panics terminate immediately without a message/backtrace. If a future Rust upgrade changes the unstable flags, the build fails visibly; pin `RUST_TOOLCHAIN` to the tested version.
+- OpenWrt binaries are standard stripped ELF executables (no UPX): squashfs/UBIFS/JFFS2 already compress packages, and UPX would add self-decompression startup/memory overhead for only a few KiB less compressed flash. They are built with `-Z build-std`/`panic=immediate-abort`: panics terminate immediately without a message/backtrace. If a future Rust upgrade changes the unstable flags, the build fails visibly; pin `RUST_TOOLCHAIN` to the tested version.
 - The HTTP server only accepts `GET`, caps request size/time, rejects path traversal, compares tokens in constant time, and is meant to stay on loopback (use LuCI or a reverse proxy).
 - ICMP probing is serialized with >=20 ms spacing to coexist with vendor flood protections that drop closely spaced echo requests.
 

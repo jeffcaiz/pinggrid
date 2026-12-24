@@ -68,8 +68,6 @@ jobs:
       OPENWRT_RELEASE: 25.12.6
       OPENWRT_ARCH: ${{ matrix.arch }}
       RUST_TOOLCHAIN: 1.100.1
-      UPX_URL: https://github.com/upx/upx/releases/download/v5.2.0/upx-5.2.0-amd64_linux.tar.xz
-      UPX_SHA256: 3db5d3294707439db97866feab8d75d800f028f48481a40547411824da4288a1
     steps:
       - uses: actions/checkout@v4
 
@@ -84,15 +82,6 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           rustup target add "${{ matrix.rust_target }}"
           rustc --version
-
-      - name: Install UPX
-        run: |
-          curl -fsSL "$UPX_URL" -o /tmp/upx.tar.xz
-          echo "$UPX_SHA256  /tmp/upx.tar.xz" | sha256sum -c -
-          mkdir -p "$HOME/.local/upx"
-          tar -xJf /tmp/upx.tar.xz -C "$HOME/.local/upx" --strip-components=1
-          echo "$HOME/.local/upx" >> "$GITHUB_PATH"
-          "$HOME/.local/upx/upx" --version
 
       - name: Download OpenWrt SDK
         env:

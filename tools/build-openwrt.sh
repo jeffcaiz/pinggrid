@@ -1,21 +1,17 @@
 #!/bin/sh
 # Build the OpenWrt daemon binary for one package architecture: dynamic musl,
 # linked with the OpenWrt SDK toolchain and the SDK-built libmbedtls, built
-# against a size-optimized std with immediate-abort panics, then UPX packed.
+# against a size-optimized std with immediate-abort panics, then stripped.
 #
 # Env: OPENWRT_ARCH (aarch64_cortex-a53 | x86_64 | arm_cortex-a7_neon-vfpv4),
 #      OPENWRT_SDK (defaults to /tmp/sdk/<matching sdk>).
-# Prerequisites: OpenWrt SDK, rust-src component, upx.
+# Prerequisites: OpenWrt SDK, rust-src component.
 set -e
 cd "$(dirname "$0")/.."
 . ./tools/arch.sh
 SDK="${OPENWRT_SDK:-$(ls -d /tmp/sdk/$SDK_GLOB 2>/dev/null | sort | tail -1)}"
 if [ -z "$SDK" ] || [ ! -d "$SDK/staging_dir" ]; then
   echo "OpenWrt SDK for $ARCH not found: set OPENWRT_SDK" >&2
-  exit 1
-fi
-if ! command -v upx >/dev/null 2>&1; then
-  echo "upx is required (pacman -S upx)" >&2
   exit 1
 fi
 if [ ! -d "$(rustc --print sysroot)/lib/rustlib/src/rust/library" ]; then
@@ -42,10 +38,8 @@ cargo build --release --target "$RUST_TARGET" \
   -Z build-std=std,panic_abort \
   -Z build-std-features=optimize_for_size
 BIN="target/$RUST_TARGET/release/pinggrid"
-if ! upx -t "$BIN" >/dev/null 2>&1; then
-  # sstrip (drop section header table / trailing zeros) before UPX saves ~0.5 KB.
-  SSTRIP=$(ls "$SDK"/staging_dir/host/bin/sstrip 2>/dev/null | head -1)
-  [ -n "$SSTRIP" ] && "$SSTRIP" -z "$BIN"
-  upx --lzma -q "$BIN"
-fi
+# Standard stripped ELF (no UPX): OpenWrt squashfs/UBIFS/JFFS2 already
+# compress, and UPX would add startup/memory overhead for ~5 KiB less flash.
+SSTRIP=$(ls "$SDK"/staging_dir/host/bin/sstrip 2>/dev/null | head -1)
+[ -n "$SSTRIP" ] && "$SSTRIP" -z "$BIN"
 ls -la "$BIN"
