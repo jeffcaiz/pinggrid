@@ -15,7 +15,7 @@ define Package/pinggrid
   SECTION:=net
   CATEGORY:=Network
   TITLE:=PingGrid - embedded-first latency monitor with smoke charts
-  DEPENDS:=+libmbedtls21 +ca-bundle +libgcc1 +ucode +ucode-mod-uci
+  DEPENDS:=+libmbedtls +ca-bundle +libgcc1 +ucode +ucode-mod-uci
 endef
 
 define Package/pinggrid/description
